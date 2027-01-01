@@ -1,0 +1,62 @@
+{
+  "entities": {
+    "CallRecord": {
+      "title": "CallRecord",
+      "description": "Raw MyOperator call event preserved permanently without deletion.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "event": { "type": "string", "maxLength": 64 },
+        "callType": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "maxLength": 64 },
+        "phoneNormalized": { "type": "string", "maxLength": 24 },
+        "durationSeconds": { "type": "number" },
+        "timestampIso": { "type": "string", "format": "date-time" },
+        "agentCanonical": { "type": "string", "maxLength": 80 },
+        "department": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "event", "callType", "status", "phoneNormalized", "timestampIso"]
+    },
+    "ImportBatch": {
+      "title": "ImportBatch",
+      "description": "Audit metadata for each CSV or Excel import operation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80 },
+        "fileName": { "type": "string", "maxLength": 256 },
+        "fileType": { "type": "string", "enum": ["call_records", "missed_call_details", "sample_seed"] },
+        "totalRows": { "type": "number" },
+        "importedRows": { "type": "number" },
+        "duplicateRows": { "type": "number" },
+        "invalidRows": { "type": "number" }
+      },
+      "required": ["id", "fileName", "fileType", "totalRows", "importedRows"]
+    },
+    "LeadOverride": {
+      "title": "LeadOverride",
+      "description": "Manual follow-up notes and workflow status for a missed-call lead.",
+      "type": "object",
+      "properties": {
+        "caseKey": { "type": "string", "maxLength": 160 },
+        "followUpStatus": { "type": "string", "enum": ["Open", "In Progress", "Contacted", "Resolved", "Escalated", "Closed"] },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["caseKey", "followUpStatus"]
+    }
+  },
+  "firestore": {
+    "/callRecords/{uid}": {
+      "schema": { "$ref": "#/entities/CallRecord" },
+      "description": "Locked backend-only collection blueprint matching server storage."
+    },
+    "/importBatches/{batchId}": {
+      "schema": { "$ref": "#/entities/ImportBatch" },
+      "description": "Locked backend-only import batch log."
+    },
+    "/leadOverrides/{caseKey}": {
+      "schema": { "$ref": "#/entities/LeadOverride" },
+      "description": "Locked backend-only lead follow-up overrides."
+    }
+  }
+}

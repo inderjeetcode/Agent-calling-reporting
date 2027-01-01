@@ -1,0 +1,437 @@
+import type {
+  AppSettings,
+  CallRecord,
+  CallbackCategory,
+  DashboardPayload,
+  DrilldownKind,
+  DrilldownResponse,
+  FilterParams,
+  FollowUpStatus,
+  ImportBatch,
+  LeadAuditEntry,
+  MissedCallCase,
+  OverviewDrilldownResponse,
+  OverviewDrilldownScope,
+  OverviewReportPayload,
+} from '../../shared/constants.ts';
+
+export function getIstTodayIso(): string {
+  const ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+  const y = ist.getUTCFullYear();
+  const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(ist.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function shiftIsoDate(isoDate: string, deltaDays: number): string {
+  const ms = Date.parse(`${isoDate}T12:00:00Z`) + deltaDays * 86400_000;
+  const d = new Date(ms);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function getPresetRange(preset: string): { startDate: string; endDate: string } {
+  const today = getIstTodayIso();
+  const [yStr, mStr] = today.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+
+  switch (preset) {
+    case 'today':
+      return { startDate: today, endDate: today };
+    case 'yesterday': {
+      const yd = shiftIsoDate(today, -1);
+      return { startDate: yd, endDate: yd };
+    }
+    case 'last7':
+      return { startDate: shiftIsoDate(today, -6), endDate: today };
+    case 'last30':
+      return { startDate: shiftIsoDate(today, -29), endDate: today };
+    case 'thisMonth':
+      return { startDate: `${y}-${String(m).padStart(2, '0')}-01`, endDate: today };
+    case 'prevMonth': {
+      const firstThisMonth = new Date(Date.UTC(y, m - 1, 1));
+      const lastPrevMonth = new Date(firstThisMonth.getTime() - 86400_000);
+      const py = lastPrevMonth.getUTCFullYear();
+      const pm = lastPrevMonth.getUTCMonth() + 1;
+      const pd = lastPrevMonth.getUTCDate();
+      return {
+        startDate: `${py}-${String(pm).padStart(2, '0')}-01`,
+        endDate: `${py}-${String(pm).padStart(2, '0')}-${String(pd).padStart(2, '0')}`,
+      };
+    }
+    default:
+      return { startDate: shiftIsoDate(today, -29), endDate: today };
+  }
+}
+
+export function buildQueryString(filters: FilterParams): string {
+  const params = new URLSearchParams();
+  if (filters.startDate) params.set('startDate', filters.startDate);
+  if (filters.endDate) params.set('endDate', filters.endDate);
+  if (filters.startTime) params.set('startTime', filters.startTime);
+  if (filters.endTime) params.set('endTime', filters.endTime);
+  if (filters.agent && filters.agent !== 'ALL') params.set('agent', filters.agent);
+  if (filters.status && filters.status !== 'ALL') params.set('status', filters.status);
+  if (filters.classification && filters.classification !== 'ALL') {
+    params.set('classification', filters.classification);
+  }
+  if (filters.bucket && filters.bucket !== 'ALL') params.set('bucket', filters.bucket);
+  if (filters.department && filters.department !== 'ALL') {
+    params.set('department', filters.department);
+  }
+  if (filters.phone && filters.phone.trim()) params.set('phone', filters.phone.trim());
+  if (filters.sortBy) params.set('sortBy', filters.sortBy);
+  if (filters.sortDir) params.set('sortDir', filters.sortDir);
+  if (filters.page) params.set('page', String(filters.page));
+  if (filters.pageSize) params.set('pageSize', String(filters.pageSize));
+  return params.toString();
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) msg = body.error;
+    } catch {
+      // ignore json parse error
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+export async function apiGetDashboard(filters: FilterParams): Promise<DashboardPayload> {
+  const qs = buildQueryString(filters);
+  return fetchJson<DashboardPayload>(`/api/dashboard${qs ? `?${qs}` : ''}`);
+}
+
+export interface MissedCallsResponse {
+  items: MissedCallCase[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  summary: {
+    totalMissed: number;
+    filteredTotal: number;
+    recovered: number;
+    lost: number;
+    pending: number;
+    repeatCases: number;
+  };
+}
+
+export async function apiGetMissedCalls(filters: FilterParams): Promise<MissedCallsResponse> {
+  const qs = buildQueryString(filters);
+  return fetchJson<MissedCallsResponse>(`/api/missed-calls${qs ? `?${qs}` : ''}`);
+}
+
+export interface CallbacksResponse {
+  items: MissedCallCase[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export async function apiGetCallbacks(
+  filters: FilterParams,
+  category: CallbackCategory,
+  ageing: string
+): Promise<CallbacksResponse> {
+  const qs = new URLSearchParams(buildQueryString(filters));
+  qs.set('category', category);
+  if (ageing && ageing !== 'ALL') qs.set('ageing', ageing);
+  return fetchJson<CallbacksResponse>(`/api/callbacks?${qs.toString()}`);
+}
+
+export interface CallRecordWithIst extends CallRecord {
+  dateIst: string;
+  timeIst: string;
+}
+
+export interface CallRecordsResponse {
+  items: CallRecordWithIst[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export async function apiGetCallRecords(filters: FilterParams): Promise<CallRecordsResponse> {
+  const qs = buildQueryString(filters);
+  return fetchJson<CallRecordsResponse>(`/api/call-records${qs ? `?${qs}` : ''}`);
+}
+
+export async function apiGetLeadAudit(): Promise<{ items: LeadAuditEntry[] }> {
+  return fetchJson<{ items: LeadAuditEntry[] }>('/api/leads/audit');
+}
+
+export async function apiUpdateLead(
+  caseKey: string,
+  payload: {
+    followUpStatus: FollowUpStatus;
+    notes: string;
+    updatedBy?: string;
+    phoneNormalized?: string;
+  }
+): Promise<void> {
+  await fetchJson(`/api/leads/${encodeURIComponent(caseKey)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function apiGetImports(): Promise<{ items: ImportBatch[] }> {
+  return fetchJson<{ items: ImportBatch[] }>('/api/imports');
+}
+
+export async function apiReprocessImports(): Promise<{ reprocessedCases: number; totalRecords: number }> {
+  return fetchJson('/api/imports/reprocess', { method: 'POST' });
+}
+
+export interface ImportPreviewResponse {
+  fileName: string;
+  format: 'csv' | 'xlsx';
+  detectedType: 'call_records' | 'missed_call_details';
+  headers: string[];
+  totalRows: number;
+  previewRows: Record<string, string>[];
+  suggestedMapping: Record<string, string>;
+  validationPreview: {
+    validRows: number;
+    duplicateRows: number;
+    invalidRows: number;
+    failedRows: number;
+    unmappedAgents: string[];
+    validationErrors: { rowNumber: number; reason: string }[];
+  };
+}
+
+export async function apiPreviewImport(file: File): Promise<ImportPreviewResponse> {
+  const fd = new FormData();
+  fd.append('file', file);
+  return fetchJson<ImportPreviewResponse>('/api/imports/preview', { method: 'POST', body: fd });
+}
+
+export interface ImportConfirmResponse {
+  batch: ImportBatch;
+  summary: {
+    totalRows: number;
+    importedRows: number;
+    duplicateRows: number;
+    invalidRows: number;
+    failedRows: number;
+    unmappedAgents: string[];
+    validationErrors: { rowNumber: number; reason: string }[];
+  };
+}
+
+export async function apiConfirmImport(
+  file: File,
+  fileType: 'call_records' | 'missed_call_details',
+  mapping: Record<string, string>
+): Promise<ImportConfirmResponse> {
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('fileType', fileType);
+  fd.append('mapping', JSON.stringify(mapping));
+  return fetchJson<ImportConfirmResponse>('/api/imports/confirm', { method: 'POST', body: fd });
+}
+
+export async function apiMapAgent(rawName: string, canonicalAgent: string): Promise<void> {
+  await fetchJson('/api/mappings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rawName, canonicalAgent }),
+  });
+}
+
+export async function apiGetSettings(): Promise<AppSettings> {
+  return fetchJson<AppSettings>('/api/settings');
+}
+
+export async function apiUpdateSettings(payload: {
+  slaThresholdMinutes: number;
+  observationWindowHours: number;
+  minSampleForRanking: number;
+  defaultDateRange?: string;
+  retentionDays?: number;
+  departments: string[];
+  scoreWeights?: {
+    recoveryRate: number;
+    slaCompliance: number;
+    fastRecovery: number;
+    lowLostRate: number;
+  };
+}): Promise<AppSettings> {
+  return fetchJson<AppSettings>('/api/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function apiGetDbHealth(): Promise<{ mode: 'postgres' | 'local'; ok: boolean; latencyMs: number }> {
+  return fetchJson('/api/health/db');
+}
+
+export async function apiLoadSampleData(): Promise<{ imported: number; duplicates: number; totalRows: number }> {
+  return fetchJson('/api/sample-data', { method: 'POST' });
+}
+
+export async function apiClearAllData(): Promise<void> {
+  await fetchJson('/api/data', { method: 'DELETE' });
+}
+
+export type ExportReportType =
+  | 'overall-summary'
+  | 'agent-performance'
+  | 'missed-calls'
+  | 'lost-leads'
+  | 'callback-management'
+  | 'recovery-analysis'
+  | 'sla-performance'
+  | 'repeat-callers'
+  | 'data-quality'
+  | 'daily-historical'
+  | 'call-records';
+
+export function triggerExport(
+  report: ExportReportType,
+  format: 'csv' | 'xlsx',
+  filters: FilterParams
+): void {
+  const qs = buildQueryString(filters);
+  const url = `/api/export/${report}?format=${format}${qs ? `&${qs}` : ''}`;
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `pulseline_${report}.${format}`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+export interface DrilldownQueryOptions {
+  kind: DrilldownKind;
+  maxMinutes?: number | null;
+  above60?: boolean;
+  hour?: number;
+}
+
+function buildDrilldownQuery(filters: FilterParams, opts: DrilldownQueryOptions): string {
+  const qs = new URLSearchParams(buildQueryString(filters));
+  qs.set('kind', opts.kind);
+  if (opts.above60 || opts.maxMinutes === null) {
+    qs.set('above60', 'true');
+  } else if (opts.maxMinutes !== undefined) {
+    qs.set('maxMinutes', String(opts.maxMinutes));
+  }
+  if (opts.hour !== undefined) {
+    qs.set('hour', String(opts.hour));
+  }
+  return qs.toString();
+}
+
+export async function apiGetDrilldown(
+  filters: FilterParams,
+  opts: DrilldownQueryOptions
+): Promise<DrilldownResponse> {
+  const qs = buildDrilldownQuery(filters, opts);
+  return fetchJson<DrilldownResponse>(`/api/drilldown?${qs}`);
+}
+
+export function triggerDrilldownExport(
+  format: 'csv' | 'xlsx',
+  filters: FilterParams,
+  opts: DrilldownQueryOptions
+): void {
+  const qs = buildDrilldownQuery(filters, opts);
+  const url = `/api/export/drilldown?format=${format}&${qs}`;
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `pulseline_${opts.kind}.${format}`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+export interface OverviewDrilldownParams {
+  scope: OverviewDrilldownScope;
+  dateKey?: string;
+  hour?: number;
+  agentName?: string;
+  bucketMinutes?: number;
+}
+
+function buildOverviewDateQuery(filters: FilterParams): URLSearchParams {
+  const qs = new URLSearchParams();
+  if (filters.startDate) qs.set('startDate', filters.startDate);
+  if (filters.endDate) qs.set('endDate', filters.endDate);
+  if (filters.startTime) qs.set('startTime', filters.startTime);
+  if (filters.endTime) qs.set('endTime', filters.endTime);
+  return qs;
+}
+
+export async function apiGetOverviewReport(filters: FilterParams): Promise<OverviewReportPayload> {
+  const qs = buildOverviewDateQuery(filters).toString();
+  return fetchJson<OverviewReportPayload>(`/api/overview-report${qs ? `?${qs}` : ''}`);
+}
+
+export async function apiGetOverviewDrilldown(
+  filters: FilterParams,
+  params: OverviewDrilldownParams
+): Promise<OverviewDrilldownResponse> {
+  const qs = buildOverviewDateQuery(filters);
+  qs.set('scope', params.scope);
+  if (params.dateKey) qs.set('dateKey', params.dateKey);
+  if (params.hour !== undefined) qs.set('hour', String(params.hour));
+  if (params.agentName) qs.set('agentName', params.agentName);
+  if (params.bucketMinutes !== undefined) qs.set('bucketMinutes', String(params.bucketMinutes));
+  return fetchJson<OverviewDrilldownResponse>(`/api/overview-drilldown?${qs.toString()}`);
+}
+
+export function triggerOverviewTableExport(
+  table: 'overall-day' | 'overall-hour' | 'agents',
+  format: 'csv' | 'xlsx',
+  filters: FilterParams
+): void {
+  const qs = buildOverviewDateQuery(filters);
+  qs.set('format', format);
+  const url = `/api/export/overview-table/${table}?${qs.toString()}`;
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `pulseline_${table}.${format}`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+export function triggerOverviewDrilldownExport(
+  format: 'csv' | 'xlsx',
+  filters: FilterParams,
+  params: OverviewDrilldownParams
+): void {
+  const qs = buildOverviewDateQuery(filters);
+  qs.set('format', format);
+  qs.set('scope', params.scope);
+  if (params.dateKey) qs.set('dateKey', params.dateKey);
+  if (params.hour !== undefined) qs.set('hour', String(params.hour));
+  if (params.agentName) qs.set('agentName', params.agentName);
+  if (params.bucketMinutes !== undefined) qs.set('bucketMinutes', String(params.bucketMinutes));
+  const url = `/api/export/overview-drilldown?${qs.toString()}`;
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `pulseline_overview_${params.scope}.${format}`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+

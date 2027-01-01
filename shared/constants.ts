@@ -1,0 +1,667 @@
+export const APPROVED_AGENTS = [
+  'Alisha',
+  'Arjun Singh',
+  'Asif',
+  'Damini Kumari',
+  'Dhananjay Bhardwaj',
+  'Emergency EOK',
+  'EOK Emergency',
+  'GK Landline 2',
+  'Harsh Sharma',
+  'Himanshi Saini',
+  'Hyderabad',
+  'Ikra Siddiqui',
+  'Inderjeet',
+  'IPD Mobile',
+  'Muskan',
+  'Naman Kumar',
+  'Night Emergency',
+  'Patient Care Coordinator',
+  'Payal Saini',
+  'Vivek Mishra',
+  'Vivek Rawat',
+] as const;
+
+export type ApprovedAgent = (typeof APPROVED_AGENTS)[number];
+
+export const DEFAULT_DEPARTMENTS = [
+  'OPD',
+  'Emergency',
+  'IPD',
+  'Diagnostics',
+  'Reception',
+  'Hyderabad',
+  'Night Shift',
+  'General',
+] as const;
+
+export const EXCLUSIVE_BUCKETS = [
+  '0–5 min',
+  'Above 5–10 min',
+  'Above 10–15 min',
+  'Above 15–20 min',
+  'Above 20–25 min',
+  'Above 25–30 min',
+  'Above 30–60 min',
+  'Above 60 min',
+  'Lost',
+  'Pending',
+] as const;
+
+export type ExclusiveBucket = (typeof EXCLUSIVE_BUCKETS)[number];
+
+export const AGEING_CATEGORIES = [
+  'Under 5 min',
+  '5–15 min',
+  '15–30 min',
+  '30–60 min',
+  '1–4 hours',
+  'Above 4 hours',
+  'Above 24 hours',
+] as const;
+
+export type AgeingCategory = (typeof AGEING_CATEGORIES)[number];
+
+export const FOLLOW_UP_STATUSES = [
+  'Open',
+  'In Progress',
+  'Contacted',
+  'Resolved',
+  'Escalated',
+  'Closed',
+] as const;
+
+export type FollowUpStatus = (typeof FOLLOW_UP_STATUSES)[number];
+
+export type LeadClassification = 'Recovered' | 'Lost' | 'Pending';
+
+export type CallbackCategory =
+  | 'awaiting_callback'
+  | 'attempted_not_connected'
+  | 'sla_breached'
+  | 'recovered'
+  | 'lost'
+  | 'repeat_customer';
+
+export interface AppSettings {
+  slaThresholdMinutes: number;
+  observationWindowHours: number;
+  minSampleForRanking: number;
+  defaultDateRange: string;
+  timezone: string;
+  retentionDays: number;
+  departments: string[];
+  scoreWeights: {
+    recoveryRate: number;
+    slaCompliance: number;
+    fastRecovery: number;
+    lowLostRate: number;
+  };
+  updatedAt: string;
+}
+
+export interface CallRecord {
+  uid: string;
+  importBatchId: string | null;
+  event: string;
+  callType: string;
+  status: string;
+  phoneRaw: string;
+  phoneNormalized: string;
+  contactName: string;
+  country: string;
+  state: string;
+  durationSeconds: number;
+  billableSeconds?: number;
+  pulseCount?: number;
+  timestampIso: string;
+  userDetail: string;
+  agentRaw: string;
+  agentCanonical: string | null;
+  agentExtension?: string;
+  callGroupId?: string;
+  isUnmappedAgent: boolean;
+  department: string;
+  logSource: string;
+  note: string;
+  sourceKind: 'call_record' | 'missed_call_detail';
+  leadOwnerRaw: string;
+  connectedDateIso: string | null;
+  connectedStatusRaw: string;
+  connectedByRaw: string;
+  createdAt: string;
+}
+
+export interface ImportBatch {
+  id: string;
+  fileName: string;
+  fileType: 'call_records' | 'missed_call_details' | 'sample_seed';
+  format: 'csv' | 'xlsx' | 'seed';
+  totalRows: number;
+  importedRows: number;
+  duplicateRows: number;
+  invalidRows: number;
+  failedRows: number;
+  unmappedAgents: string[];
+  columnMapping: Record<string, string>;
+  notes: string;
+  createdAt: string;
+}
+
+export interface LeadOverride {
+  caseKey: string;
+  followUpStatus: FollowUpStatus;
+  notes: string;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface LeadAuditEntry {
+  id: string;
+  caseKey: string;
+  phoneNormalized: string;
+  action: string;
+  previousStatus: string | null;
+  newStatus: string | null;
+  previousNotes: string | null;
+  newNotes: string | null;
+  updatedBy: string;
+  createdAt: string;
+}
+
+export interface AgentMapping {
+  rawName: string;
+  canonicalAgent: string;
+  createdAt: string;
+}
+
+export interface TimelineEvent {
+  uid: string;
+  kind: 'first_missed' | 'repeat_missed' | 'callback_attempt' | 'connected';
+  event: string;
+  status: string;
+  callType: string;
+  agent: string;
+  durationSeconds: number;
+  timestampIso: string;
+  dateIst: string;
+  timeIst: string;
+  note: string;
+}
+
+export interface MissedCallCase {
+  caseKey: string;
+  phoneNormalized: string;
+  phoneDisplay: string;
+  contactName: string;
+  leadOwner: string;
+  isUnmappedOwner: boolean;
+  missedBy: string;
+  department: string;
+  missedCallIso: string;
+  missedCallDate: string;
+  missedCallTime: string;
+  lastMissedCallIso: string;
+  lastMissedCallDate: string;
+  lastMissedCallTime: string;
+  firstCallbackIso: string | null;
+  firstCallbackDate: string | null;
+  firstCallbackTime: string | null;
+  lastCallbackIso: string | null;
+  lastCallbackDate: string | null;
+  lastCallbackTime: string | null;
+  connectedIso: string | null;
+  connectedDate: string | null;
+  connectedTime: string | null;
+  connectedStatus: 'Connected' | 'Not Connected';
+  connectedBy: string | null;
+  recoverySource: 'outgoing_callback' | 'incoming_received' | 'import_metadata' | null;
+  recoveredByDifferentAgent: boolean;
+  recoverySeconds: number | null;
+  recoveryMinutes: number | null;
+  elapsedMinutes: number;
+  ageingCategory: AgeingCategory;
+  exclusiveBucket: ExclusiveBucket;
+  callbackAttempts: number;
+  repeatMissedCalls: number;
+  classification: LeadClassification;
+  withinSla: boolean;
+  slaBreached: boolean;
+  slaStatus: 'Within SLA' | 'SLA Breached' | 'Lost Lead' | 'Pending';
+  followUpStatus: FollowUpStatus;
+  notes: string;
+  overrideUpdatedAt: string | null;
+  timeline: TimelineEvent[];
+}
+
+export interface AgentPerformanceRow {
+  agentName: string;
+  extension: string;
+  isApprovedRoster: boolean;
+  // A. Event-level Call Activity (attributed to User Detail agent for every call event)
+  totalCalls: number;
+  incomingMissedEvents: number;
+  incomingReceivedEvents: number;
+  outgoingConnectedEvents: number;
+  outgoingUnsuccessfulEvents: number;
+  // B. Customer-level Unique Missed Call Recovery
+  totalMissedCalls: number; // Unique Missed Cases Assigned
+  uniqueCasesRecovered: number; // Unique cases actually connected/recovered by THIS agent
+  assignedCasesRecovered: number; // Cases assigned to this agent recovered by self or peer
+  // Cumulative counts (retained for secondary analytics & rankings)
+  within5: number;
+  within10: number;
+  within15: number;
+  within20: number;
+  within25: number;
+  within30: number;
+  within60: number;
+  after60: number;
+  // Exclusive buckets (timing breakdown for assigned cases)
+  ex5: number;
+  ex10: number;
+  ex15: number;
+  ex20: number;
+  ex25: number;
+  ex30: number;
+  ex60: number;
+  exAfter60: number;
+  lostLeads: number;
+  pendingRecovery: number;
+  balanceRecovered: number;
+  recoveryRate: number;
+  slaAchievementRate: number;
+  slaBreachedCount: number;
+  recoveredByOthersCount: number;
+  recoveredForOthersCount: number;
+  avgRecoveryMinutes: number | null;
+  lostLeadRate: number;
+  overallScore: number | null;
+  sufficientData: boolean;
+}
+
+export interface HistoricalPeriodRow {
+  key: string;
+  label: string;
+  totalCalls: number;
+  totalMissedCalls: number;
+  successfullyConnected: number;
+  lostLeads: number;
+  pendingVerification: number;
+  recoveryRate: number;
+  avgRecoveryMinutes: number | null;
+  slaCompliancePct: number;
+}
+
+export interface FilterParams {
+  startDate?: string;
+  endDate?: string;
+  startTime?: string;
+  endTime?: string;
+  agent?: string;
+  status?: string;
+  classification?: string;
+  bucket?: string;
+  department?: string;
+  phone?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  page?: number;
+  pageSize?: number;
+}
+
+export interface KpiMetric {
+  value: number;
+  previousValue: number;
+  deltaPercent: number | null;
+  rate?: number;
+  previousRate?: number;
+  tooltip: string;
+}
+
+export interface DashboardPayload {
+  activePeriodLabel: string;
+  previousPeriodLabel: string;
+  observationWindowNote: string;
+  timezone: string;
+  hasSampleData: boolean;
+  totalStoredRecords: number;
+  settings: AppSettings;
+  kpis: {
+    totalCalls: KpiMetric;
+    totalMissedCalls: KpiMetric;
+    successfullyConnected: KpiMetric;
+    lostLeads: KpiMetric;
+    pendingRecovery: KpiMetric;
+    balanceRecovered: KpiMetric;
+    recoveryRate: KpiMetric;
+    lostLeadRate: KpiMetric;
+    avgRecoveryTime: KpiMetric;
+    medianRecoveryTime: KpiMetric;
+    slaAchievement: KpiMetric;
+  };
+  exclusiveBuckets: { bucket: ExclusiveBucket; count: number; percentage: number }[];
+  cumulativeRecovery: {
+    label: string;
+    minutes: number | null; // null represents "Above 60 min"
+    count: number; // unique customer cases recovered in this threshold
+    percentage: number;
+    associatedMissedEvents: number; // total missed incoming events belonging to those recovered cases
+  }[];
+  secondaryRecovery: {
+    above60Count: number;
+    above60Pct: number;
+    above60AssociatedMissedEvents: number;
+    neverConnectedCount: number;
+    neverConnectedPct: number;
+    neverConnectedAssociatedMissedEvents: number;
+    averageMinutes: number;
+    medianMinutes: number;
+  };
+  coreMetrics: {
+    totalIncomingMissedEvents: number;
+    totalOutgoingFailedAttempts: number;
+    uniqueMissedCustomers: number;
+    successfullyConnectedUniqueCustomers: number;
+    lostUniqueCustomers: number;
+    pendingVerificationCustomers: number;
+    totalCallbackAttempts: number;
+    totalMissedEventsBeforeRecovery: number;
+    uniqueCustomerRecoveryRate: number;
+    uniqueCustomerLostRate: number;
+    uniqueCustomersFormulaPassed: boolean;
+    uniqueMissedCases: number;
+    totalUniqueCalls: number;
+    uniqueConnectedCalls: number;
+    unassignedSupportMissedEvents: number;
+  };
+  agentPerformance: AgentPerformanceRow[];
+  teamTotal: AgentPerformanceRow;
+  unassignedSummary: AgentPerformanceRow;
+  charts: {
+    overallRecovery: { name: string; connected: number; lost: number; pending: number }[];
+    recoveryDistribution: { bucket: string; count: number; associatedMissedEvents: number }[];
+    agentMissedCalls: { agent: string; fullName: string; missed: number }[];
+    agentRecoveryComparison: {
+      agent: string;
+      fullName: string;
+      totalMissed: number;
+      recovered: number;
+      lost: number;
+      pending: number;
+    }[];
+    hourlyTrend: {
+      hourIndex: number;
+      hour: string;
+      rangeLabel: string;
+      missed: number;
+      recovered: number;
+      totalCalls: number;
+    }[];
+    recoveryRateByAgent: { agent: string; fullName: string; rate: number; slaRate: number; missed: number }[];
+    dailyTrend: { date: string; label: string; missed: number; recovered: number; lost: number; pending: number; slaPct: number }[];
+    slaSplit: { name: string; value: number; fill: string }[];
+    repeatSummary: {
+      uniqueNumbers: number;
+      repeatCallers: number;
+      totalRepeatEvents: number;
+      categories: { label: string; count: number }[];
+      topNumbers: {
+        phoneDisplay: string;
+        phoneNormalized: string;
+        totalMissedCalls: number;
+        callbackAttempts: number;
+        connected: boolean;
+        assignedAgent: string;
+        status: LeadClassification;
+      }[];
+    };
+  };
+  sla: {
+    thresholdMinutes: number;
+    recoveredWithinSla: number;
+    recoveredAfterSla: number;
+    currentlyBreaching: number;
+    stillPendingWithinSla: number;
+    slaAchievementPct: number;
+    breaches: MissedCallCase[];
+  };
+  callbackSummary: {
+    awaitingCallback: number;
+    attemptedNotConnected: number;
+    slaBreached: number;
+    recovered: number;
+    lost: number;
+    repeatCustomer: number;
+    ageingBreakdown: { category: AgeingCategory; count: number }[];
+  };
+  historical: {
+    daily: HistoricalPeriodRow[];
+    weekly: HistoricalPeriodRow[];
+    monthly: HistoricalPeriodRow[];
+  };
+  repeatCallers: {
+    phoneNormalized: string;
+    phoneDisplay: string;
+    contactName: string;
+    totalMissedCalls: number;
+    firstMissedIso: string;
+    firstMissedLabel: string;
+    lastMissedIso: string;
+    lastMissedLabel: string;
+    totalCallbackAttempts: number;
+    successfulConnections: number;
+    successfullyConnected: boolean;
+    assignedAgent: string;
+    currentStatus: LeadClassification;
+    category: string;
+  }[];
+  dataQuality: {
+    totalCallRecords: number;
+    totalMissedCases: number;
+    totalMissedEvents: number;
+    totalCallbackAttempts: number;
+    totalSuccessfulRecoveries: number;
+    unmatchedCallbacks: number;
+    balanceCheckPassed: boolean;
+    expectedBalance: number;
+    actualConnected: number;
+    discrepancy: number;
+    exclusiveSumPassed: boolean;
+    exclusiveSum: number;
+    eventReconciliation: {
+      totalCallEvents: number;
+      sumAgentCallEvents: number;
+      totalMissedEvents: number;
+      sumAgentMissedEvents: number;
+      incomingReceivedEvents: number;
+      outgoingConnectedEvents: number;
+      outgoingUnsuccessfulEvents: number;
+      passed: boolean;
+    };
+    recoveryReconciliation: {
+      uniqueMissedCases: number;
+      uniqueRecoveredCases: number;
+      uniqueLostCases: number;
+      pendingVerificationCases: number;
+      sumOutcomeCases: number;
+      sumAgentAssignedCases: number;
+      sumAgentCreditedRecoveries: number;
+      passed: boolean;
+    };
+    unmappedAgents: { rawName: string; count: number; lastSeenIso: string }[];
+    unassignedMissedCount: number;
+    invalidPhoneCount: number;
+    missingTimestampCount: number;
+    duplicatePreventedTotal: number;
+    activeMappings: AgentMapping[];
+  };
+}
+
+export type DrilldownKind =
+  | 'missed_events'
+  | 'outgoing_failed'
+  | 'unique_customers'
+  | 'connected_customers'
+  | 'lost_customers'
+  | 'pending_customers'
+  | 'callback_attempts'
+  | 'missed_before_recovery'
+  | 'recovery_bucket'
+  | 'never_connected'
+  | 'hourly_missed'
+  | 'total_unique_calls'
+  | 'unique_connected_calls'
+  | 'unassigned_support_missed';
+
+export interface MissedEventLegRow {
+  uid: string;
+  timestampIso: string;
+  dateIst: string;
+  timeIst: string;
+  hourIndex: number;
+  hourRangeLabel: string;
+  phoneNormalized: string;
+  phoneDisplay: string;
+  contactName: string;
+  agentName: string;
+  extension: string;
+  isApprovedRoster: boolean;
+  department: string;
+  callEvent: string;
+  rowStatus: string;
+  legStatus: string;
+  durationSeconds: number;
+  note: string;
+  isMultiLegRollover: boolean;
+}
+
+export interface UniqueCustomerSummaryRow {
+  phoneNormalized: string;
+  phoneDisplay: string;
+  contactName: string;
+  totalMissedEvents: number;
+  totalConnectedEvents: number;
+  missedEventsBeforeRecovery: number;
+  callbackAttempts: number;
+  totalCases: number;
+  recoveredCases: number;
+  status: LeadClassification;
+  firstMissedIso: string;
+  firstMissedLabel: string;
+  lastMissedIso: string;
+  lastMissedLabel: string;
+  firstConnectedIso: string | null;
+  firstConnectedLabel: string | null;
+  recoveryMinutes: number | null;
+  connectedBy: string | null;
+  assignedAgent: string;
+  latestCaseKey: string;
+}
+
+export interface OutgoingAttemptRow {
+  uid: string;
+  timestampIso: string;
+  dateIst: string;
+  timeIst: string;
+  phoneNormalized: string;
+  phoneDisplay: string;
+  contactName: string;
+  agentName: string;
+  extension: string;
+  department: string;
+  event: string;
+  status: string;
+  durationSeconds: number;
+  matchedToMissedCase: boolean;
+  note: string;
+}
+
+export interface DrilldownResponse {
+  kind: DrilldownKind;
+  title: string;
+  subtitle: string;
+  rowType: 'missed_events' | 'customers' | 'cases' | 'outgoing_attempts';
+  totalCount: number;
+  totalAssociatedMissedEvents?: number;
+  missedEvents: MissedEventLegRow[];
+  customers: UniqueCustomerSummaryRow[];
+  cases: MissedCallCase[];
+  outgoingAttempts: OutgoingAttemptRow[];
+}
+
+export interface OverviewDayRow {
+  dateKey: string;
+  dateLabel: string;
+  totalIncomingCalls: number;
+  totalMissedCalls: number;
+  missedPercentage: number | null;
+  recoveredCount: number;
+  avgRecoverySeconds: number | null;
+}
+
+export interface OverviewHourRow {
+  hourIndex: number;
+  hourRangeLabel: string;
+  totalIncomingCalls: number;
+  totalMissedCalls: number;
+  missedPercentage: number | null;
+  recoveredCount: number;
+  avgRecoverySeconds: number | null;
+}
+
+export interface OverviewTotalRow {
+  label: string;
+  totalIncomingCalls: number;
+  totalMissedCalls: number;
+  missedPercentage: number | null;
+  recoveredCount: number;
+  avgRecoverySeconds: number | null;
+}
+
+export interface OverviewAgentRow {
+  agentName: string;
+  extension: string;
+  totalCalls: number;
+  totalMissedCalls: number;
+  rec5: number;
+  rec10: number;
+  rec15: number;
+  rec20: number;
+  rec25: number;
+  rec30: number;
+  rec60: number;
+}
+
+export interface OverviewReportPayload {
+  activePeriodLabel: string;
+  timezone: string;
+  overallDay: OverviewDayRow[];
+  overallHour: OverviewHourRow[];
+  overallTotal: OverviewTotalRow;
+  agentRows: OverviewAgentRow[];
+  teamTotal: OverviewAgentRow;
+}
+
+export type OverviewDrilldownScope =
+  | 'day_missed'
+  | 'hour_calls'
+  | 'hour_missed'
+  | 'agent_missed'
+  | 'agent_recovered_bucket'
+  | 'day_recovered'
+  | 'hour_recovered'
+  | 'total_missed'
+  | 'total_recovered';
+
+export interface OverviewDrilldownResponse {
+  scope: OverviewDrilldownScope;
+  title: string;
+  subtitle: string;
+  rowType: 'call_legs' | 'cases';
+  totalCount: number;
+  callLegs: MissedEventLegRow[];
+  cases: MissedCallCase[];
+}
+
+

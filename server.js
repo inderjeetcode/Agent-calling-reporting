@@ -1,0 +1,3470 @@
+// server.ts
+import "dotenv/config";
+import crypto2 from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
+import express from "express";
+import rateLimit from "express-rate-limit";
+import helmet from "helmet";
+import multer from "multer";
+import * as XLSX2 from "xlsx";
+import { z } from "zod";
+
+// shared/constants.ts
+var APPROVED_AGENTS = [
+  "Alisha",
+  "Arjun Singh",
+  "Asif",
+  "Damini Kumari",
+  "Dhananjay Bhardwaj",
+  "Emergency EOK",
+  "EOK Emergency",
+  "GK Landline 2",
+  "Harsh Sharma",
+  "Himanshi Saini",
+  "Hyderabad",
+  "Ikra Siddiqui",
+  "Inderjeet",
+  "IPD Mobile",
+  "Muskan",
+  "Naman Kumar",
+  "Night Emergency",
+  "Patient Care Coordinator",
+  "Payal Saini",
+  "Vivek Mishra",
+  "Vivek Rawat"
+];
+var DEFAULT_DEPARTMENTS = [
+  "OPD",
+  "Emergency",
+  "IPD",
+  "Diagnostics",
+  "Reception",
+  "Hyderabad",
+  "Night Shift",
+  "General"
+];
+var EXCLUSIVE_BUCKETS = [
+  "0\u20135 min",
+  "Above 5\u201310 min",
+  "Above 10\u201315 min",
+  "Above 15\u201320 min",
+  "Above 20\u201325 min",
+  "Above 25\u201330 min",
+  "Above 30\u201360 min",
+  "Above 60 min",
+  "Lost",
+  "Pending"
+];
+var AGEING_CATEGORIES = [
+  "Under 5 min",
+  "5\u201315 min",
+  "15\u201330 min",
+  "30\u201360 min",
+  "1\u20134 hours",
+  "Above 4 hours",
+  "Above 24 hours"
+];
+var FOLLOW_UP_STATUSES = [
+  "Open",
+  "In Progress",
+  "Contacted",
+  "Resolved",
+  "Escalated",
+  "Closed"
+];
+
+// server/db.ts
+import fs from "node:fs";
+import path from "node:path";
+import { Pool } from "pg";
+var DEFAULT_SETTINGS = {
+  slaThresholdMinutes: 5,
+  observationWindowHours: 24,
+  minSampleForRanking: 5,
+  defaultDateRange: "last30",
+  timezone: "Asia/Kolkata",
+  retentionDays: 730,
+  departments: [...DEFAULT_DEPARTMENTS],
+  scoreWeights: {
+    recoveryRate: 40,
+    slaCompliance: 30,
+    fastRecovery: 20,
+    lowLostRate: 10
+  },
+  updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+};
+var DATA_DIR = path.resolve(process.cwd(), "data");
+var STORE_PATH = path.resolve(DATA_DIR, "pulseline-store.json");
+var pgPool = null;
+var pgInitialized = false;
+var memoryStore = null;
+function isPostgresConfigured() {
+  return Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim().length > 0);
+}
+function getPool() {
+  if (!pgPool) {
+    pgPool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      max: 12,
+      idleTimeoutMillis: 3e4,
+      connectionTimeoutMillis: 1e4
+    });
+  }
+  return pgPool;
+}
+async function checkDatabaseHealth() {
+  const started = Date.now();
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPool();
+      await pool.query("SELECT 1");
+      return { mode: "postgres", ok: true, latencyMs: Date.now() - started };
+    } catch {
+      return { mode: "postgres", ok: false, latencyMs: Date.now() - started };
+    }
+  }
+  return { mode: "local", ok: true, latencyMs: Date.now() - started };
+}
+async function ensurePostgresSchema() {
+  if (pgInitialized) return;
+  const pool = getPool();
+  const migrationPath = path.resolve(process.cwd(), "server/migrations/001_initial_schema.sql");
+  const sql = fs.readFileSync(migrationPath, "utf-8");
+  await pool.query(sql);
+  for (let i = 0; i < APPROVED_AGENTS.length; i++) {
+    const name = APPROVED_AGENTS[i];
+    await pool.query(
+      `INSERT INTO agents (agent_name, department, is_active, sort_order)
+       VALUES ($1, $2, TRUE, $3)
+       ON CONFLICT (agent_name) DO NOTHING`,
+      [name, inferDefaultDepartment(name), i + 1]
+    );
+  }
+  pgInitialized = true;
+}
+function inferDefaultDepartment(agentName) {
+  const lower = agentName.toLowerCase();
+  if (lower.includes("night")) return "Night Shift";
+  if (lower.includes("emergency")) return "Emergency";
+  if (lower.includes("ipd")) return "IPD";
+  if (lower.includes("hyderabad")) return "Hyderabad";
+  if (lower.includes("gk landline") || lower.includes("patient care")) return "Reception";
+  return "OPD";
+}
+function loadLocalStore() {
+  if (memoryStore) return memoryStore;
+  try {
+    if (fs.existsSync(STORE_PATH)) {
+      const raw = fs.readFileSync(STORE_PATH, "utf-8");
+      const parsed = JSON.parse(raw);
+      memoryStore = {
+        settings: {
+          ...DEFAULT_SETTINGS,
+          ...parsed.settings ?? {},
+          scoreWeights: {
+            ...DEFAULT_SETTINGS.scoreWeights,
+            ...parsed.settings?.scoreWeights ?? {}
+          }
+        },
+        callRecords: Array.isArray(parsed.callRecords) ? parsed.callRecords : [],
+        importBatches: Array.isArray(parsed.importBatches) ? parsed.importBatches : [],
+        leadOverrides: Array.isArray(parsed.leadOverrides) ? parsed.leadOverrides : [],
+        leadAuditLog: Array.isArray(parsed.leadAuditLog) ? parsed.leadAuditLog : [],
+        agentMappings: Array.isArray(parsed.agentMappings) ? parsed.agentMappings : []
+      };
+      return memoryStore;
+    }
+  } catch (err) {
+    console.error("Failed to read local store, initializing clean store:", err);
+  }
+  memoryStore = {
+    settings: { ...DEFAULT_SETTINGS },
+    callRecords: [],
+    importBatches: [],
+    leadOverrides: [],
+    leadAuditLog: [],
+    agentMappings: []
+  };
+  return memoryStore;
+}
+function persistLocalStore(store) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmpPath = `${STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(store), "utf-8");
+  fs.renameSync(tmpPath, STORE_PATH);
+}
+async function getAllDataSnapshot() {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const [settingsRes, agentsRes, recordsRes, batchesRes, notesRes, auditRes, mappingsRes] = await Promise.all([
+      pool.query("SELECT * FROM settings WHERE id = 1"),
+      pool.query("SELECT id, agent_name FROM agents"),
+      pool.query("SELECT * FROM call_records ORDER BY timestamp DESC"),
+      pool.query("SELECT * FROM import_batches ORDER BY imported_at DESC"),
+      pool.query("SELECT DISTINCT ON (case_key) case_key, follow_up_status, note, updated_by, created_at FROM lead_notes ORDER BY case_key, created_at DESC"),
+      pool.query("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 500"),
+      pool.query("SELECT aa.raw_agent_name, a.agent_name, aa.created_at FROM agent_aliases aa JOIN agents a ON a.id = aa.agent_id ORDER BY aa.created_at DESC")
+    ]);
+    const agentById = /* @__PURE__ */ new Map();
+    for (const a of agentsRes.rows) {
+      agentById.set(Number(a.id), String(a.agent_name));
+    }
+    const s = settingsRes.rows[0];
+    const settings = s ? {
+      slaThresholdMinutes: Number(s.sla_threshold_minutes),
+      observationWindowHours: Number(s.observation_window_hours),
+      minSampleForRanking: Number(s.min_sample_for_ranking),
+      defaultDateRange: String(s.default_date_range ?? "last30"),
+      timezone: String(s.timezone ?? "Asia/Kolkata"),
+      retentionDays: Number(s.retention_days ?? 730),
+      departments: Array.isArray(s.departments_json) ? s.departments_json : [...DEFAULT_DEPARTMENTS],
+      scoreWeights: s.score_weights_json && typeof s.score_weights_json === "object" ? { ...DEFAULT_SETTINGS.scoreWeights, ...s.score_weights_json } : { ...DEFAULT_SETTINGS.scoreWeights },
+      updatedAt: new Date(s.updated_at).toISOString()
+    } : { ...DEFAULT_SETTINGS };
+    const callRecords = recordsRes.rows.map((r) => {
+      const canonical = r.agent_id ? agentById.get(Number(r.agent_id)) ?? null : null;
+      return {
+        uid: String(r.uid),
+        importBatchId: r.import_batch_id ? String(r.import_batch_id) : null,
+        event: String(r.event),
+        callType: String(r.call_type),
+        status: String(r.status),
+        phoneRaw: String(r.phone_number),
+        phoneNormalized: String(r.normalized_phone_number),
+        contactName: String(r.contact_name ?? ""),
+        country: String(r.country ?? "India"),
+        state: String(r.state ?? ""),
+        durationSeconds: Number(r.duration_seconds ?? 0),
+        billableSeconds: Number(r.billable_seconds ?? 0),
+        pulseCount: Number(r.pulse_count ?? 0),
+        timestampIso: new Date(r.timestamp).toISOString(),
+        userDetail: String(r.user_detail ?? ""),
+        agentRaw: String(r.agent_name_raw ?? ""),
+        agentCanonical: canonical,
+        isUnmappedAgent: !canonical && Boolean(String(r.agent_name_raw ?? "").trim()),
+        department: String(r.department ?? "General"),
+        logSource: String(r.log_source ?? "MyOperator"),
+        note: String(r.any_note ?? ""),
+        sourceKind: r.source_kind === "missed_call_detail" ? "missed_call_detail" : "call_record",
+        leadOwnerRaw: String(r.lead_owner_raw ?? ""),
+        connectedDateIso: r.connected_date_iso ? new Date(r.connected_date_iso).toISOString() : null,
+        connectedStatusRaw: String(r.connected_status_raw ?? ""),
+        connectedByRaw: String(r.connected_by_raw ?? ""),
+        createdAt: new Date(r.created_at).toISOString()
+      };
+    });
+    const importBatches = batchesRes.rows.map((b) => ({
+      id: String(b.id),
+      fileName: String(b.file_name),
+      fileType: b.file_type,
+      format: b.format,
+      totalRows: Number(b.total_records),
+      importedRows: Number(b.successful_records),
+      duplicateRows: Number(b.duplicate_records),
+      invalidRows: Number(b.invalid_records ?? 0),
+      failedRows: Number(b.failed_records),
+      unmappedAgents: Array.isArray(b.unmapped_agents_json) ? b.unmapped_agents_json : [],
+      columnMapping: b.column_mapping_json && typeof b.column_mapping_json === "object" ? b.column_mapping_json : {},
+      notes: String(b.notes ?? ""),
+      createdAt: new Date(b.imported_at).toISOString()
+    }));
+    const leadOverrides = notesRes.rows.map((o) => ({
+      caseKey: String(o.case_key),
+      followUpStatus: o.follow_up_status,
+      notes: String(o.note ?? ""),
+      updatedBy: String(o.updated_by ?? "MIS Operator"),
+      updatedAt: new Date(o.created_at).toISOString()
+    }));
+    const leadAuditLog = auditRes.rows.map((a) => ({
+      id: String(a.id),
+      caseKey: String(a.record_id),
+      phoneNormalized: String(a.phone_normalized ?? ""),
+      action: String(a.action_type),
+      previousStatus: a.previous_value ? String(a.previous_value) : null,
+      newStatus: a.new_value ? String(a.new_value) : null,
+      previousNotes: null,
+      newNotes: null,
+      updatedBy: String(a.updated_by ?? "MIS Operator"),
+      createdAt: new Date(a.created_at).toISOString()
+    }));
+    const agentMappings = mappingsRes.rows.map((m) => ({
+      rawName: String(m.raw_agent_name),
+      canonicalAgent: String(m.agent_name),
+      createdAt: new Date(m.created_at).toISOString()
+    }));
+    return { settings, callRecords, importBatches, leadOverrides, leadAuditLog, agentMappings };
+  }
+  return loadLocalStore();
+}
+async function insertCallRecordsIdempotent(batch, records) {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const agentsRes = await client.query("SELECT id, agent_name FROM agents");
+      const agentIdMap = /* @__PURE__ */ new Map();
+      for (const a of agentsRes.rows) {
+        agentIdMap.set(String(a.agent_name).toLowerCase(), Number(a.id));
+      }
+      await client.query(
+        `INSERT INTO import_batches
+          (id, file_name, file_type, format, total_records, successful_records, duplicate_records, invalid_records, failed_records, import_status, unmapped_agents_json, column_mapping_json, notes, imported_at)
+         VALUES ($1,$2,$3,$4,$5,0,0,$6,$7,'processing',$8::jsonb,$9::jsonb,$10,$11)`,
+        [
+          batch.id,
+          batch.fileName,
+          batch.fileType,
+          batch.format,
+          batch.totalRows,
+          batch.invalidRows,
+          batch.failedRows,
+          JSON.stringify(batch.unmappedAgents),
+          JSON.stringify(batch.columnMapping),
+          batch.notes,
+          batch.createdAt
+        ]
+      );
+      let imported2 = 0;
+      let duplicates2 = 0;
+      for (const r of records) {
+        const agentId = r.agentCanonical ? agentIdMap.get(r.agentCanonical.toLowerCase()) ?? null : null;
+        const res = await client.query(
+          `INSERT INTO call_records
+            (uid, event, call_type, status, phone_number, normalized_phone_number, contact_name, country, state, agent_id, agent_name_raw, user_detail, department, duration_seconds, billable_seconds, pulse_count, timestamp, log_source, any_note, source_kind, lead_owner_raw, connected_date_iso, connected_status_raw, connected_by_raw, import_batch_id, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
+           ON CONFLICT (uid) DO NOTHING`,
+          [
+            r.uid,
+            r.event,
+            r.callType,
+            r.status,
+            r.phoneRaw,
+            r.phoneNormalized,
+            r.contactName,
+            r.country,
+            r.state,
+            agentId,
+            r.agentRaw,
+            r.userDetail,
+            r.department,
+            r.durationSeconds,
+            r.billableSeconds ?? r.durationSeconds,
+            r.pulseCount ?? (r.durationSeconds > 0 ? Math.ceil(r.durationSeconds / 60) : 0),
+            r.timestampIso,
+            r.logSource,
+            r.note,
+            r.sourceKind,
+            r.leadOwnerRaw,
+            r.connectedDateIso,
+            r.connectedStatusRaw,
+            r.connectedByRaw,
+            r.importBatchId,
+            r.createdAt
+          ]
+        );
+        if ((res.rowCount ?? 0) > 0) imported2++;
+        else duplicates2++;
+      }
+      await client.query(
+        `UPDATE import_batches SET successful_records = $2, duplicate_records = $3, import_status = 'completed' WHERE id = $1`,
+        [batch.id, imported2, batch.duplicateRows + duplicates2]
+      );
+      await client.query("COMMIT");
+      return { imported: imported2, duplicates: duplicates2 };
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  const store = loadLocalStore();
+  const existingUids = new Set(store.callRecords.map((r) => r.uid));
+  let imported = 0;
+  let duplicates = 0;
+  for (const r of records) {
+    if (existingUids.has(r.uid)) {
+      duplicates++;
+      continue;
+    }
+    existingUids.add(r.uid);
+    store.callRecords.push({
+      ...r,
+      billableSeconds: r.billableSeconds ?? r.durationSeconds,
+      pulseCount: r.pulseCount ?? (r.durationSeconds > 0 ? Math.ceil(r.durationSeconds / 60) : 0)
+    });
+    imported++;
+  }
+  store.importBatches.unshift({
+    ...batch,
+    importedRows: imported,
+    duplicateRows: batch.duplicateRows + duplicates
+  });
+  persistLocalStore(store);
+  return { imported, duplicates };
+}
+async function updateSettings(partial) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const current = (await getAllDataSnapshot()).settings;
+    const next = {
+      slaThresholdMinutes: partial.slaThresholdMinutes ?? current.slaThresholdMinutes,
+      observationWindowHours: partial.observationWindowHours ?? current.observationWindowHours,
+      minSampleForRanking: partial.minSampleForRanking ?? current.minSampleForRanking,
+      defaultDateRange: partial.defaultDateRange ?? current.defaultDateRange,
+      timezone: "Asia/Kolkata",
+      retentionDays: partial.retentionDays ?? current.retentionDays,
+      departments: partial.departments ?? current.departments,
+      scoreWeights: partial.scoreWeights ?? current.scoreWeights,
+      updatedAt: now
+    };
+    await pool.query(
+      `UPDATE settings
+       SET sla_threshold_minutes = $1,
+           observation_window_hours = $2,
+           min_sample_for_ranking = $3,
+           default_date_range = $4,
+           timezone = $5,
+           retention_days = $6,
+           departments_json = $7::jsonb,
+           score_weights_json = $8::jsonb,
+           updated_at = $9
+       WHERE id = 1`,
+      [
+        next.slaThresholdMinutes,
+        next.observationWindowHours,
+        next.minSampleForRanking,
+        next.defaultDateRange,
+        next.timezone,
+        next.retentionDays,
+        JSON.stringify(next.departments),
+        JSON.stringify(next.scoreWeights),
+        next.updatedAt
+      ]
+    );
+    return next;
+  }
+  const store = loadLocalStore();
+  store.settings = {
+    slaThresholdMinutes: partial.slaThresholdMinutes ?? store.settings.slaThresholdMinutes,
+    observationWindowHours: partial.observationWindowHours ?? store.settings.observationWindowHours,
+    minSampleForRanking: partial.minSampleForRanking ?? store.settings.minSampleForRanking,
+    defaultDateRange: partial.defaultDateRange ?? store.settings.defaultDateRange,
+    timezone: "Asia/Kolkata",
+    retentionDays: partial.retentionDays ?? store.settings.retentionDays,
+    departments: partial.departments ?? store.settings.departments,
+    scoreWeights: partial.scoreWeights ?? store.settings.scoreWeights,
+    updatedAt: now
+  };
+  persistLocalStore(store);
+  return store.settings;
+}
+async function saveLeadOverrideWithAudit(override, auditEntry) {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `INSERT INTO lead_notes (id, case_key, follow_up_status, note, updated_by, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [
+          `NOTE-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          override.caseKey,
+          override.followUpStatus,
+          override.notes,
+          override.updatedBy,
+          override.updatedAt
+        ]
+      );
+      await client.query(
+        `INSERT INTO audit_logs
+          (id, action_type, record_id, phone_normalized, previous_value, new_value, updated_by, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [
+          auditEntry.id,
+          auditEntry.action,
+          auditEntry.caseKey,
+          auditEntry.phoneNormalized,
+          `${auditEntry.previousStatus ?? ""} | ${auditEntry.previousNotes ?? ""}`.trim(),
+          `${auditEntry.newStatus ?? ""} | ${auditEntry.newNotes ?? ""}`.trim(),
+          auditEntry.updatedBy,
+          auditEntry.createdAt
+        ]
+      );
+      await client.query("COMMIT");
+      return { override, audit: auditEntry };
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  const store = loadLocalStore();
+  const idx = store.leadOverrides.findIndex((o) => o.caseKey === override.caseKey);
+  if (idx >= 0) store.leadOverrides[idx] = override;
+  else store.leadOverrides.push(override);
+  store.leadAuditLog.unshift(auditEntry);
+  if (store.leadAuditLog.length > 500) {
+    store.leadAuditLog = store.leadAuditLog.slice(0, 500);
+  }
+  persistLocalStore(store);
+  return { override, audit: auditEntry };
+}
+async function saveAgentMapping(rawName, canonicalAgent) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const trimmed = rawName.trim();
+  const lower = trimmed.toLowerCase();
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const agentRes = await client.query(
+        "SELECT id FROM agents WHERE LOWER(agent_name) = $1 LIMIT 1",
+        [canonicalAgent.toLowerCase()]
+      );
+      if (agentRes.rows.length === 0) throw new Error("Approved agent not found.");
+      const agentId = Number(agentRes.rows[0].id);
+      await client.query(
+        `INSERT INTO agent_aliases (agent_id, raw_agent_name, created_at)
+         VALUES ($1,$2,$3)
+         ON CONFLICT (raw_agent_name) DO UPDATE SET
+           agent_id = EXCLUDED.agent_id,
+           created_at = EXCLUDED.created_at`,
+        [agentId, trimmed, now]
+      );
+      await client.query(
+        `UPDATE call_records
+         SET agent_id = $2
+         WHERE LOWER(TRIM(agent_name_raw)) = $1 OR LOWER(TRIM(lead_owner_raw)) = $1`,
+        [lower, agentId]
+      );
+      await client.query("COMMIT");
+      return;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  const store = loadLocalStore();
+  const idx = store.agentMappings.findIndex((m) => m.rawName.toLowerCase() === lower);
+  if (idx >= 0) {
+    store.agentMappings[idx] = { rawName: trimmed, canonicalAgent, createdAt: now };
+  } else {
+    store.agentMappings.unshift({ rawName: trimmed, canonicalAgent, createdAt: now });
+  }
+  for (const r of store.callRecords) {
+    if (r.agentRaw.trim().toLowerCase() === lower || r.leadOwnerRaw.trim().toLowerCase() === lower) {
+      r.agentCanonical = canonicalAgent;
+      r.isUnmappedAgent = false;
+    }
+  }
+  persistLocalStore(store);
+}
+async function clearAllData() {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    await pool.query(
+      "TRUNCATE missed_call_events, callback_attempts, missed_call_cases, call_records, import_batches, lead_notes, audit_logs, agent_aliases RESTART IDENTITY CASCADE"
+    );
+    return;
+  }
+  const store = loadLocalStore();
+  store.callRecords = [];
+  store.importBatches = [];
+  store.leadOverrides = [];
+  store.leadAuditLog = [];
+  store.agentMappings = [];
+  persistLocalStore(store);
+}
+
+// server/importParser.ts
+import crypto from "node:crypto";
+import Papa from "papaparse";
+import * as XLSX from "xlsx";
+
+// server/recoveryEngine.ts
+var IST_OFFSET_MS = 5.5 * 60 * 60 * 1e3;
+var APPROVED_LOOKUP = new Map(
+  APPROVED_AGENTS.map((name) => [name.toLowerCase(), name])
+);
+function normalizePhone(raw) {
+  if (!raw) return "";
+  const digits = String(raw).replace(/\D/g, "");
+  if (digits.length === 12 && digits.startsWith("91")) return digits.slice(2);
+  if (digits.length === 11 && digits.startsWith("0")) return digits.slice(1);
+  if (digits.length > 10 && digits.startsWith("0091")) return digits.slice(4);
+  return digits;
+}
+function formatPhoneDisplay(normalized, rawFallback) {
+  if (normalized.length === 10) {
+    return `+91 ${normalized.slice(0, 5)} ${normalized.slice(5)}`;
+  }
+  return rawFallback && rawFallback.trim() ? rawFallback.trim() : normalized || "Unknown";
+}
+var LEG_MISSED_RE = /\s*\((?:missed|no\s*answer|unanswered|busy|abandoned|failed|not\s*connected|voicemail|drop(?:ped)?|ring(?:ing)?)\)\s*/i;
+var LEG_RECEIVED_RE = /\s*\((?:received|connected|answered|completed)\)\s*/i;
+var LEG_DIR_RE = /\s*\((?:outgoing|incoming)\)\s*$/i;
+function parseSingleUserDetail(raw) {
+  const cleaned = (raw ?? "").trim();
+  if (!cleaned) return { agentName: "Unassigned", extension: "", legStatus: null };
+  let legStatus = null;
+  if (LEG_RECEIVED_RE.test(cleaned)) {
+    legStatus = "received";
+  } else if (LEG_MISSED_RE.test(cleaned)) {
+    legStatus = "missed";
+  }
+  let working = cleaned.replace(LEG_RECEIVED_RE, " ").replace(LEG_MISSED_RE, " ").replace(LEG_DIR_RE, " ").replace(/\s+/g, " ").trim();
+  let extension = "";
+  const extMatch = working.match(/(?:\(|[-–,]|\s|^)(?:ext(?:ension)?\.?\s*[:#-]?\s*)(\d{1,6})\)?/i);
+  if (extMatch) {
+    extension = extMatch[1];
+    const stripped = working.replace(/\s*\(\s*ext(?:ension)?\.?\s*[:#-]?\s*\d{1,6}\s*\)/i, "").replace(/\s+[-–,]?\s*ext(?:ension)?\.?\s*[:#-]?\s*\d{1,6}\b/i, "").replace(/\s+/g, " ").trim();
+    if (stripped.length >= 2) {
+      working = stripped;
+    }
+  } else {
+    const trailDash = working.match(/^(.+?)\s*[-–]\s*(\d{2,5})$/);
+    if (trailDash) {
+      working = trailDash[1].trim();
+      extension = trailDash[2];
+    }
+  }
+  return { agentName: working || cleaned, extension, legStatus };
+}
+function parseUserDetailLegs(raw) {
+  const full = (raw ?? "").trim();
+  if (!full) {
+    return [{ rawSegment: "", agentName: "Unassigned", extension: "", legStatus: null }];
+  }
+  if (!full.includes("|")) {
+    const single = parseSingleUserDetail(full);
+    return [{ rawSegment: full, ...single }];
+  }
+  const parts = full.split("|").map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) {
+    return [{ rawSegment: "", agentName: "Unassigned", extension: "", legStatus: null }];
+  }
+  return parts.map((segment) => ({
+    rawSegment: segment,
+    ...parseSingleUserDetail(segment)
+  }));
+}
+function parseUserDetail(raw) {
+  const legs = parseUserDetailLegs(raw);
+  const preferred = legs.length > 1 ? [...legs].reverse().find((l) => l.legStatus === "received") ?? legs[0] : legs[0];
+  return { agentName: preferred.agentName, extension: preferred.extension };
+}
+function resolveCanonicalAgent(rawName, mappings) {
+  const parsed = parseUserDetail(rawName);
+  const cleaned = parsed.agentName;
+  if (!cleaned || cleaned === "Unassigned") return { canonical: null, isUnmapped: false };
+  const lower = cleaned.toLowerCase();
+  const exact = APPROVED_LOOKUP.get(lower);
+  if (exact) return { canonical: exact, isUnmapped: false };
+  const stripped = lower.replace(/\([^)]*\)/g, "").replace(/\s+/g, " ").trim();
+  const strippedExact = APPROVED_LOOKUP.get(stripped);
+  if (strippedExact) return { canonical: strippedExact, isUnmapped: false };
+  const manual = mappings.find(
+    (m) => m.rawName.trim().toLowerCase() === (rawName ?? "").trim().toLowerCase() || m.rawName.trim().toLowerCase() === lower
+  );
+  if (manual && APPROVED_LOOKUP.has(manual.canonicalAgent.toLowerCase())) {
+    return {
+      canonical: APPROVED_LOOKUP.get(manual.canonicalAgent.toLowerCase()),
+      isUnmapped: false
+    };
+  }
+  return { canonical: null, isUnmapped: true };
+}
+function resolveAttributedAgent(rawName, mappings, existingExtension) {
+  const parsed = parseUserDetail(rawName);
+  const extension = existingExtension?.trim() || parsed.extension;
+  const resolved = resolveCanonicalAgent(rawName, mappings);
+  if (resolved.canonical) {
+    return { displayName: resolved.canonical, extension, isApprovedRoster: true };
+  }
+  return {
+    displayName: parsed.agentName || "Unassigned",
+    extension,
+    isApprovedRoster: false
+  };
+}
+function expandRecordToLegs(r, mappings) {
+  const rawDetail = (r.userDetail || r.agentRaw || "").trim();
+  const parsedLegs = parseUserDetailLegs(rawDetail);
+  const direction = isOutgoingCallEvent(r) ? "outgoing" : "incoming";
+  const rowIsMissed = isMissedCallEvent(r);
+  const rowIsConnected = isConnectedEvent(r);
+  return parsedLegs.map((seg, legIndex) => {
+    const fallbackExt = parsedLegs.length === 1 ? r.agentExtension : "";
+    const attr = resolveAttributedAgent(seg.rawSegment, mappings, seg.extension || fallbackExt);
+    let outcome;
+    if (direction === "outgoing") {
+      if (seg.legStatus === "received") outcome = "connected";
+      else if (seg.legStatus === "missed") outcome = "unsuccessful";
+      else outcome = rowIsConnected ? "connected" : "unsuccessful";
+    } else {
+      if (seg.legStatus === "missed") outcome = "missed";
+      else if (seg.legStatus === "received") outcome = "received";
+      else if (rowIsMissed) outcome = "missed";
+      else if (rowIsConnected) outcome = "received";
+      else outcome = "other";
+    }
+    return {
+      displayName: attr.displayName,
+      extension: attr.extension,
+      isApprovedRoster: attr.isApprovedRoster,
+      direction,
+      outcome,
+      rawSegment: seg.rawSegment,
+      record: r,
+      legIndex,
+      legCount: parsedLegs.length
+    };
+  });
+}
+function toIstParts(iso) {
+  const d = new Date(iso);
+  const shifted = new Date(d.getTime() + IST_OFFSET_MS);
+  const y = shifted.getUTCFullYear();
+  const m = shifted.getUTCMonth();
+  const day = shifted.getUTCDate();
+  const hh = shifted.getUTCHours();
+  const mm = shifted.getUTCMinutes();
+  const ss = shifted.getUTCSeconds();
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const ampm = hh >= 12 ? "PM" : "AM";
+  const h12 = hh % 12 === 0 ? 12 : hh % 12;
+  const dayOfWeek = (shifted.getUTCDay() + 6) % 7;
+  const weekStart = new Date(Date.UTC(y, m, day - dayOfWeek));
+  const wkY = weekStart.getUTCFullYear();
+  const wkM = String(weekStart.getUTCMonth() + 1).padStart(2, "0");
+  const wkD = String(weekStart.getUTCDate()).padStart(2, "0");
+  return {
+    date: `${y}-${String(m + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`,
+    time: `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`,
+    hhmm: `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`,
+    hour: hh,
+    monthKey: `${y}-${String(m + 1).padStart(2, "0")}`,
+    monthLabel: `${months[m]} ${y}`,
+    weekKey: `${wkY}-${wkM}-${wkD}`,
+    displayDate: `${String(day).padStart(2, "0")} ${months[m]} ${y}`,
+    displayTime: `${String(h12).padStart(2, "0")}:${String(mm).padStart(2, "0")} ${ampm}`
+  };
+}
+function istDateRangeToUtcMs(startDate, endDate) {
+  const startMs = startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate) ? Date.parse(`${startDate}T00:00:00+05:30`) : null;
+  const endMs = endDate && /^\d{4}-\d{2}-\d{2}$/.test(endDate) ? Date.parse(`${endDate}T23:59:59.999+05:30`) : null;
+  return {
+    startMs: startMs !== null && Number.isFinite(startMs) ? startMs : null,
+    endMs: endMs !== null && Number.isFinite(endMs) ? endMs : null
+  };
+}
+function parseTimeToMinutes(t) {
+  if (!t || !/^\d{2}:\d{2}$/.test(t)) return null;
+  const [hh, mm] = t.split(":").map(Number);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+function matchesTimeWindow(iso, startTime, endTime) {
+  const s = parseTimeToMinutes(startTime);
+  const e = parseTimeToMinutes(endTime);
+  if (s === null && e === null) return true;
+  const parts = toIstParts(iso);
+  const mins = parts.hour * 60 + Number(parts.hhmm.slice(3, 5));
+  if (s !== null && e !== null) {
+    if (s <= e) return mins >= s && mins <= e;
+    return mins >= s || mins <= e;
+  }
+  if (s !== null) return mins >= s;
+  if (e !== null) return mins <= e;
+  return true;
+}
+function isMissedCallEvent(r) {
+  if (r.sourceKind === "missed_call_detail") return true;
+  const status = r.status.toLowerCase();
+  const type = r.callType.toLowerCase();
+  const event = r.event.toLowerCase();
+  const isOutgoing = type.includes("out") || event.includes("out") || event.includes("callback") || event.includes("dial");
+  if (isOutgoing) return false;
+  const isIncoming = type.includes("in") || event.includes("in") || type === "missed" || event.includes("missed") || !type && !event;
+  if (!isIncoming) return false;
+  return status.includes("miss") || status.includes("no answer") || status.includes("no_answer") || status.includes("unanswered") || status.includes("abandon") || status.includes("voicemail") || status.includes("busy") || status.includes("drop") || status.includes("not connected");
+}
+function isOutgoingCallEvent(r) {
+  const type = r.callType.toLowerCase();
+  const event = r.event.toLowerCase();
+  return type.includes("out") || event.includes("out") || event.includes("callback") || event.includes("dial");
+}
+function isConnectedEvent(r) {
+  const status = r.status.toLowerCase();
+  if (status.includes("miss") || status.includes("no answer") || status.includes("no_answer") || status.includes("unanswered") || status.includes("abandon") || status.includes("fail") || status.includes("busy") || status.includes("not connected") || status.includes("cancel")) {
+    return false;
+  }
+  return status.includes("connect") || status.includes("answer") || status.includes("complete") || status.includes("received") || r.durationSeconds > 0;
+}
+function classifyExclusiveBucket(recoveryMinutes, elapsedMinutes, observationWindowMinutes) {
+  if (recoveryMinutes === null) {
+    return elapsedMinutes > observationWindowMinutes ? "Lost" : "Pending";
+  }
+  if (recoveryMinutes <= 5) return "0\u20135 min";
+  if (recoveryMinutes <= 10) return "Above 5\u201310 min";
+  if (recoveryMinutes <= 15) return "Above 10\u201315 min";
+  if (recoveryMinutes <= 20) return "Above 15\u201320 min";
+  if (recoveryMinutes <= 25) return "Above 20\u201325 min";
+  if (recoveryMinutes <= 30) return "Above 25\u201330 min";
+  if (recoveryMinutes <= 60) return "Above 30\u201360 min";
+  return "Above 60 min";
+}
+function classifyAgeingCategory(ageMinutes) {
+  if (ageMinutes < 5) return "Under 5 min";
+  if (ageMinutes < 15) return "5\u201315 min";
+  if (ageMinutes < 30) return "15\u201330 min";
+  if (ageMinutes < 60) return "30\u201360 min";
+  if (ageMinutes < 240) return "1\u20134 hours";
+  if (ageMinutes < 1440) return "Above 4 hours";
+  return "Above 24 hours";
+}
+function computeMedian(values) {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 0) {
+    return (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+  return sorted[mid];
+}
+function buildAllMissedCallCases(records, settings, overrides, nowMs = Date.now(), mappings = []) {
+  const observationWindowMinutes = settings.observationWindowHours * 60;
+  const observationWindowMs = observationWindowMinutes * 6e4;
+  const slaThreshold = settings.slaThresholdMinutes;
+  const overrideMap = new Map(overrides.map((o) => [o.caseKey, o]));
+  const byPhone = /* @__PURE__ */ new Map();
+  for (const r of records) {
+    if (!r.phoneNormalized) continue;
+    let list = byPhone.get(r.phoneNormalized);
+    if (!list) {
+      list = [];
+      byPhone.set(r.phoneNormalized, list);
+    }
+    list.push(r);
+  }
+  const completedGroups = [];
+  const usedRecoveryUids = /* @__PURE__ */ new Set();
+  const matchedCallbackUids = /* @__PURE__ */ new Set();
+  let totalMissedEvents = 0;
+  for (const [phone, rawEvents] of byPhone.entries()) {
+    const sortedEvents = [...rawEvents].sort(
+      (a, b) => Date.parse(a.timestampIso) - Date.parse(b.timestampIso)
+    );
+    let openCase = null;
+    for (const ev of sortedEvents) {
+      const evMs = Date.parse(ev.timestampIso);
+      const evGroup = (ev.callGroupId ?? "").trim();
+      const legs = expandRecordToLegs(ev, mappings);
+      const incomingMissedLegs = legs.filter(
+        (l) => l.direction === "incoming" && l.outcome === "missed"
+      );
+      const rowIsMissed = isMissedCallEvent(ev) || incomingMissedLegs.length > 0;
+      const receivedLeg = ev.sourceKind !== "missed_call_detail" ? [...legs].reverse().find((l) => l.outcome === "received" || l.outcome === "connected") ?? null : null;
+      const hasRowConnection = ev.sourceKind !== "missed_call_detail" && (receivedLeg !== null ? legs.length > 1 || isConnectedEvent(ev) : isConnectedEvent(ev));
+      if (rowIsMissed) {
+        const missedEntriesForRow = incomingMissedLegs.length > 0 ? incomingMissedLegs.map((l) => ({
+          record: ev,
+          agentDisplay: l.extension ? `${l.displayName} (ext. ${l.extension})` : l.displayName,
+          ownerName: l.displayName,
+          isApprovedRoster: l.isApprovedRoster,
+          rawSegment: l.rawSegment,
+          legIndex: l.legIndex
+        })) : [
+          (() => {
+            const first = legs[0];
+            return {
+              record: ev,
+              agentDisplay: first.extension ? `${first.displayName} (ext. ${first.extension})` : first.displayName,
+              ownerName: first.displayName,
+              isApprovedRoster: first.isApprovedRoster,
+              rawSegment: first.rawSegment,
+              legIndex: 0
+            };
+          })()
+        ];
+        totalMissedEvents += missedEntriesForRow.length;
+        const sameGroupId2 = !evGroup || !openCase?.callGroupId || evGroup === openCase.callGroupId;
+        const withinOpenEpisode = openCase !== null && sameGroupId2 && evMs - openCase.lastMissedMs <= observationWindowMs;
+        if (withinOpenEpisode && openCase) {
+          openCase.events.push(ev);
+          openCase.missedLegs.push(...missedEntriesForRow);
+          openCase.lastMissedMs = evMs;
+        } else {
+          if (openCase) completedGroups.push(openCase);
+          const firstMiss = missedEntriesForRow[0];
+          openCase = {
+            caseKey: `${phone}::${ev.uid}`,
+            phone,
+            callGroupId: evGroup,
+            owner: firstMiss.ownerName,
+            isUnmapped: !firstMiss.isApprovedRoster,
+            missedByLabel: firstMiss.rawSegment || firstMiss.agentDisplay,
+            events: [ev],
+            missedLegs: [...missedEntriesForRow],
+            callbacks: [],
+            firstMs: evMs,
+            lastMissedMs: evMs,
+            connectedIso: null,
+            connectedBy: null,
+            connectedEventUid: null,
+            recoverySource: null
+          };
+        }
+        if (hasRowConnection && !usedRecoveryUids.has(ev.uid) && openCase) {
+          openCase.connectedIso = ev.timestampIso;
+          openCase.connectedBy = receivedLeg?.displayName || openCase.owner;
+          openCase.connectedEventUid = ev.uid;
+          openCase.recoverySource = isOutgoingCallEvent(ev) ? "outgoing_callback" : "incoming_received";
+          usedRecoveryUids.add(ev.uid);
+          matchedCallbackUids.add(ev.uid);
+          completedGroups.push(openCase);
+          openCase = null;
+        }
+        continue;
+      }
+      if (!openCase) continue;
+      const sameGroupId = !evGroup || !openCase.callGroupId || evGroup === openCase.callGroupId;
+      const withinWindow = evMs <= openCase.lastMissedMs + observationWindowMs;
+      if (!sameGroupId || !withinWindow) {
+        if (!withinWindow) {
+          completedGroups.push(openCase);
+          openCase = null;
+        }
+        continue;
+      }
+      if (isOutgoingCallEvent(ev)) {
+        openCase.callbacks.push(ev);
+        matchedCallbackUids.add(ev.uid);
+      }
+      if (ev.sourceKind !== "missed_call_detail" && !usedRecoveryUids.has(ev.uid) && isConnectedEvent(ev)) {
+        openCase.connectedIso = ev.timestampIso;
+        openCase.connectedBy = receivedLeg?.displayName || openCase.owner;
+        openCase.connectedEventUid = ev.uid;
+        openCase.recoverySource = isOutgoingCallEvent(ev) ? "outgoing_callback" : "incoming_received";
+        usedRecoveryUids.add(ev.uid);
+        matchedCallbackUids.add(ev.uid);
+        completedGroups.push(openCase);
+        openCase = null;
+      }
+    }
+    if (openCase) {
+      completedGroups.push(openCase);
+    }
+  }
+  const cases = [];
+  for (const grp of completedGroups) {
+    const firstMissed = grp.events[0];
+    const lastMissed = grp.events[grp.events.length - 1];
+    const firstMissedMs = grp.firstMs;
+    let connectedIso = grp.connectedIso;
+    let connectedBy = grp.connectedBy;
+    let connectedEventUid = grp.connectedEventUid;
+    let recoverySource = grp.recoverySource;
+    for (const ev of grp.events) {
+      if (ev.sourceKind === "missed_call_detail" && ev.connectedDateIso && ev.connectedStatusRaw.toLowerCase().includes("connect") && !ev.connectedStatusRaw.toLowerCase().includes("not")) {
+        if (!connectedIso || Date.parse(ev.connectedDateIso) < Date.parse(connectedIso)) {
+          connectedIso = ev.connectedDateIso;
+          connectedBy = ev.connectedByRaw ? resolveAttributedAgent(ev.connectedByRaw, mappings).displayName : grp.owner;
+          connectedEventUid = `${ev.uid}-conn`;
+          recoverySource = "import_metadata";
+        }
+      }
+    }
+    const recoverySeconds = connectedIso ? Math.max(0, Math.round((Date.parse(connectedIso) - firstMissedMs) / 1e3)) : null;
+    const recoveryMinutes = recoverySeconds !== null ? recoverySeconds / 60 : null;
+    const elapsedMinutes = Math.max(0, (nowMs - firstMissedMs) / 6e4);
+    const exclusiveBucket = classifyExclusiveBucket(
+      recoveryMinutes,
+      elapsedMinutes,
+      observationWindowMinutes
+    );
+    const classification = recoveryMinutes !== null ? "Recovered" : exclusiveBucket === "Lost" ? "Lost" : "Pending";
+    const withinSla = recoveryMinutes !== null && recoveryMinutes <= slaThreshold;
+    const slaBreached = recoveryMinutes !== null && recoveryMinutes > slaThreshold || recoveryMinutes === null && elapsedMinutes > slaThreshold;
+    const slaStatus = withinSla ? "Within SLA" : classification === "Lost" ? "Lost Lead" : slaBreached ? "SLA Breached" : "Pending";
+    const recoveredByDifferentAgent = Boolean(
+      connectedBy && connectedBy.toLowerCase() !== grp.owner.toLowerCase()
+    );
+    const timeline = [];
+    for (let i = 0; i < grp.missedLegs.length; i++) {
+      const mLeg = grp.missedLegs[i];
+      const ev = mLeg.record;
+      const p = toIstParts(ev.timestampIso);
+      timeline.push({
+        uid: `${ev.uid}-leg-${mLeg.legIndex}`,
+        kind: i === 0 ? "first_missed" : "repeat_missed",
+        event: ev.event,
+        status: "Missed",
+        callType: ev.callType,
+        agent: mLeg.agentDisplay,
+        durationSeconds: 0,
+        timestampIso: ev.timestampIso,
+        dateIst: p.displayDate,
+        timeIst: p.displayTime,
+        note: ev.note
+      });
+    }
+    for (const ev of grp.callbacks) {
+      if (ev.uid === connectedEventUid) continue;
+      const p = toIstParts(ev.timestampIso);
+      const cbLeg = expandRecordToLegs(ev, mappings).slice(-1)[0];
+      timeline.push({
+        uid: ev.uid,
+        kind: "callback_attempt",
+        event: ev.event,
+        status: ev.status,
+        callType: ev.callType,
+        agent: cbLeg.extension ? `${cbLeg.displayName} (ext. ${cbLeg.extension})` : cbLeg.displayName,
+        durationSeconds: ev.durationSeconds,
+        timestampIso: ev.timestampIso,
+        dateIst: p.displayDate,
+        timeIst: p.displayTime,
+        note: ev.note
+      });
+    }
+    if (connectedIso) {
+      const p = toIstParts(connectedIso);
+      const matchedEv = (byPhone.get(grp.phone) ?? []).find((ev) => ev.uid === connectedEventUid) ?? null;
+      timeline.push({
+        uid: connectedEventUid ?? `${grp.caseKey}-conn`,
+        kind: "connected",
+        event: recoverySource === "incoming_received" ? "Incoming Received (Recovered)" : recoverySource === "outgoing_callback" ? "Outgoing Callback (Connected)" : "Successful Connection",
+        status: "Connected",
+        callType: matchedEv?.callType ?? "Connected",
+        agent: connectedBy || grp.owner,
+        durationSeconds: matchedEv?.durationSeconds ?? 0,
+        timestampIso: connectedIso,
+        dateIst: p.displayDate,
+        timeIst: p.displayTime,
+        note: ""
+      });
+    }
+    timeline.sort((a, b) => Date.parse(a.timestampIso) - Date.parse(b.timestampIso));
+    const firstParts = toIstParts(firstMissed.timestampIso);
+    const lastParts = toIstParts(lastMissed.timestampIso);
+    const firstCallback = grp.callbacks[0] ?? null;
+    const lastCallback = grp.callbacks[grp.callbacks.length - 1] ?? null;
+    const firstCbParts = firstCallback ? toIstParts(firstCallback.timestampIso) : null;
+    const lastCbParts = lastCallback ? toIstParts(lastCallback.timestampIso) : null;
+    const connParts = connectedIso ? toIstParts(connectedIso) : null;
+    const legacyKey = `${grp.phone}::${grp.owner.toLowerCase()}`;
+    const override = overrideMap.get(grp.caseKey) ?? overrideMap.get(legacyKey);
+    cases.push({
+      caseKey: grp.caseKey,
+      phoneNormalized: grp.phone,
+      phoneDisplay: formatPhoneDisplay(grp.phone, firstMissed.phoneRaw),
+      contactName: firstMissed.contactName || "",
+      leadOwner: grp.owner,
+      isUnmappedOwner: grp.isUnmapped,
+      missedBy: grp.missedByLabel || grp.owner,
+      department: firstMissed.department || "General",
+      missedCallIso: firstMissed.timestampIso,
+      missedCallDate: firstParts.displayDate,
+      missedCallTime: firstParts.displayTime,
+      lastMissedCallIso: lastMissed.timestampIso,
+      lastMissedCallDate: lastParts.displayDate,
+      lastMissedCallTime: lastParts.displayTime,
+      firstCallbackIso: firstCallback?.timestampIso ?? null,
+      firstCallbackDate: firstCbParts?.displayDate ?? null,
+      firstCallbackTime: firstCbParts?.displayTime ?? null,
+      lastCallbackIso: lastCallback?.timestampIso ?? null,
+      lastCallbackDate: lastCbParts?.displayDate ?? null,
+      lastCallbackTime: lastCbParts?.displayTime ?? null,
+      connectedIso,
+      connectedDate: connParts?.displayDate ?? null,
+      connectedTime: connParts?.displayTime ?? null,
+      connectedStatus: connectedIso ? "Connected" : "Not Connected",
+      connectedBy,
+      recoverySource,
+      recoveredByDifferentAgent,
+      recoverySeconds,
+      recoveryMinutes: recoveryMinutes !== null ? Number(recoveryMinutes.toFixed(1)) : null,
+      elapsedMinutes: Math.round(elapsedMinutes),
+      ageingCategory: classifyAgeingCategory(elapsedMinutes),
+      exclusiveBucket,
+      callbackAttempts: grp.callbacks.length,
+      repeatMissedCalls: Math.max(0, grp.missedLegs.length - 1),
+      classification,
+      withinSla,
+      slaBreached,
+      slaStatus,
+      followUpStatus: override?.followUpStatus ?? (classification === "Recovered" ? "Resolved" : "Open"),
+      notes: override?.notes ?? "",
+      overrideUpdatedAt: override?.updatedAt ?? null,
+      timeline
+    });
+  }
+  cases.sort((a, b) => Date.parse(b.missedCallIso) - Date.parse(a.missedCallIso));
+  return { cases, matchedCallbackUids, totalMissedEvents };
+}
+function filterRecords(records, filters) {
+  const { startMs, endMs } = istDateRangeToUtcMs(filters.startDate, filters.endDate);
+  const phoneNeedle = normalizePhone(filters.phone ?? "");
+  const rawPhoneNeedle = (filters.phone ?? "").trim().toLowerCase();
+  return records.filter((r) => {
+    const ms = Date.parse(r.timestampIso);
+    if (startMs !== null && ms < startMs) return false;
+    if (endMs !== null && ms > endMs) return false;
+    if (!matchesTimeWindow(r.timestampIso, filters.startTime, filters.endTime)) return false;
+    if (filters.agent && filters.agent !== "ALL") {
+      const target = filters.agent.toLowerCase();
+      const canon = (r.agentCanonical ?? "").toLowerCase();
+      const legs = parseUserDetailLegs(r.userDetail || r.agentRaw);
+      const anyLegMatches = legs.some((l) => l.agentName.toLowerCase() === target);
+      if (canon !== target && !anyLegMatches) return false;
+    }
+    if (filters.department && filters.department !== "ALL") {
+      if (r.department.toLowerCase() !== filters.department.toLowerCase()) return false;
+    }
+    if (filters.status && filters.status !== "ALL") {
+      const s = filters.status.toLowerCase();
+      if (s === "incoming") {
+        if (isOutgoingCallEvent(r)) return false;
+        if (!r.callType.toLowerCase().includes("in") && !r.event.toLowerCase().includes("in")) return false;
+      } else if (s === "outgoing") {
+        if (!isOutgoingCallEvent(r)) return false;
+      } else if (s === "missed") {
+        const hasMissedLeg = !isOutgoingCallEvent(r) && parseUserDetailLegs(r.userDetail || r.agentRaw).some((l) => l.legStatus === "missed");
+        if (!isMissedCallEvent(r) && !hasMissedLeg) return false;
+      } else if (s === "connected") {
+        const hasReceivedLeg = parseUserDetailLegs(r.userDetail || r.agentRaw).some(
+          (l) => l.legStatus === "received"
+        );
+        if (!isConnectedEvent(r) && !hasReceivedLeg) return false;
+      } else if (!r.status.toLowerCase().includes(s)) {
+        return false;
+      }
+    }
+    if (rawPhoneNeedle) {
+      const hitNorm = phoneNeedle && r.phoneNormalized.includes(phoneNeedle);
+      const hitRaw = r.phoneRaw.toLowerCase().includes(rawPhoneNeedle);
+      const hitName = r.contactName.toLowerCase().includes(rawPhoneNeedle);
+      if (!hitNorm && !hitRaw && !hitName) return false;
+    }
+    return true;
+  });
+}
+function filterCases(cases, filters) {
+  const { startMs, endMs } = istDateRangeToUtcMs(filters.startDate, filters.endDate);
+  const phoneNeedle = normalizePhone(filters.phone ?? "");
+  const rawPhoneNeedle = (filters.phone ?? "").trim().toLowerCase();
+  return cases.filter((c) => {
+    const ms = Date.parse(c.missedCallIso);
+    if (startMs !== null && ms < startMs) return false;
+    if (endMs !== null && ms > endMs) return false;
+    if (!matchesTimeWindow(c.missedCallIso, filters.startTime, filters.endTime)) return false;
+    if (filters.agent && filters.agent !== "ALL") {
+      if (c.leadOwner !== filters.agent) return false;
+    }
+    if (filters.department && filters.department !== "ALL") {
+      if (c.department.toLowerCase() !== filters.department.toLowerCase()) return false;
+    }
+    if (filters.classification && filters.classification !== "ALL") {
+      if (c.classification !== filters.classification) return false;
+    }
+    if (filters.bucket && filters.bucket !== "ALL") {
+      if (c.exclusiveBucket !== filters.bucket) return false;
+    }
+    if (filters.status && filters.status !== "ALL") {
+      const s = filters.status.toLowerCase();
+      if (s === "connected" && c.connectedStatus !== "Connected") return false;
+      if (s === "missed" && c.connectedStatus === "Connected") return false;
+    }
+    if (rawPhoneNeedle) {
+      const hitNorm = phoneNeedle && c.phoneNormalized.includes(phoneNeedle);
+      const hitRaw = c.phoneDisplay.toLowerCase().includes(rawPhoneNeedle);
+      const hitName = c.contactName.toLowerCase().includes(rawPhoneNeedle);
+      if (!hitNorm && !hitRaw && !hitName) return false;
+    }
+    return true;
+  });
+}
+function calcDeltaPercent(curr, prev) {
+  if (prev === 0) return curr === 0 ? 0 : null;
+  return Number(((curr - prev) / prev * 100).toFixed(1));
+}
+function buildMetric(value, previousValue, tooltip, rate, previousRate) {
+  return {
+    value: Number(value.toFixed(1)),
+    previousValue: Number(previousValue.toFixed(1)),
+    deltaPercent: calcDeltaPercent(value, previousValue),
+    rate: rate !== void 0 ? Number(rate.toFixed(1)) : void 0,
+    previousRate: previousRate !== void 0 ? Number(previousRate.toFixed(1)) : void 0,
+    tooltip
+  };
+}
+function computeSummaryStats(records, cases, slaMinutes) {
+  const totalCalls = records.length;
+  const totalMissedCalls = cases.length;
+  const connectedCases = cases.filter((c) => c.classification === "Recovered");
+  const successfullyConnected = connectedCases.length;
+  const lostLeads = cases.filter((c) => c.classification === "Lost").length;
+  const pendingRecovery = cases.filter((c) => c.classification === "Pending").length;
+  const balanceRecovered = totalMissedCalls - lostLeads - pendingRecovery;
+  const recoveryRate = totalMissedCalls > 0 ? successfullyConnected / totalMissedCalls * 100 : 0;
+  const lostLeadRate = totalMissedCalls > 0 ? lostLeads / totalMissedCalls * 100 : 0;
+  const recoveryTimes = connectedCases.map((c) => c.recoveryMinutes).filter((v) => v !== null);
+  const avgRecoveryTime = recoveryTimes.length > 0 ? recoveryTimes.reduce((acc, v) => acc + v, 0) / recoveryTimes.length : 0;
+  const medianRecoveryTime = computeMedian(recoveryTimes);
+  const withinSlaCount = connectedCases.filter(
+    (c) => c.recoveryMinutes !== null && c.recoveryMinutes <= slaMinutes
+  ).length;
+  const slaRate = totalMissedCalls > 0 ? withinSlaCount / totalMissedCalls * 100 : 0;
+  return {
+    totalCalls,
+    totalMissedCalls,
+    successfullyConnected,
+    lostLeads,
+    pendingRecovery,
+    balanceRecovered,
+    recoveryRate,
+    lostLeadRate,
+    avgRecoveryTime,
+    medianRecoveryTime,
+    withinSlaCount,
+    slaRate
+  };
+}
+function computeWeightedScore(recoveryRate, slaRate, avgRecMinutes, lostRate, weights) {
+  const totalW = weights.recoveryRate + weights.slaCompliance + weights.fastRecovery + weights.lowLostRate;
+  if (totalW <= 0) return null;
+  const fastScore = avgRecMinutes === null ? 0 : Math.max(0, Math.min(100, 100 - avgRecMinutes / 60 * 100));
+  const lowLostScore = Math.max(0, 100 - lostRate);
+  const raw = (recoveryRate * weights.recoveryRate + slaRate * weights.slaCompliance + fastScore * weights.fastRecovery + lowLostScore * weights.lowLostRate) / totalW;
+  return Number(raw.toFixed(1));
+}
+function computeAgentRow(agentName, extension, isApprovedRoster, agentLegs, assignedCases, allFilteredCases, settings) {
+  const totalCalls = agentLegs.length;
+  let incomingMissedEvents = 0;
+  let incomingReceivedEvents = 0;
+  let outgoingConnectedEvents = 0;
+  let outgoingUnsuccessfulEvents = 0;
+  for (const leg of agentLegs) {
+    if (leg.outcome === "connected") {
+      outgoingConnectedEvents++;
+    } else if (leg.outcome === "unsuccessful") {
+      outgoingUnsuccessfulEvents++;
+    } else if (leg.outcome === "missed") {
+      incomingMissedEvents++;
+    } else if (leg.outcome === "received") {
+      incomingReceivedEvents++;
+    }
+  }
+  const totalMissedCalls = assignedCases.length;
+  const assignedRecoveredCases = assignedCases.filter((c) => c.classification === "Recovered");
+  const assignedCasesRecovered = assignedRecoveredCases.length;
+  const creditedRecoveries = allFilteredCases.filter(
+    (c) => c.classification === "Recovered" && (c.connectedBy ?? "").toLowerCase() === agentName.toLowerCase()
+  );
+  const uniqueCasesRecovered = creditedRecoveries.length;
+  const within5 = assignedRecoveredCases.filter((c) => (c.recoveryMinutes ?? 9999) <= 5).length;
+  const within10 = assignedRecoveredCases.filter((c) => (c.recoveryMinutes ?? 9999) <= 10).length;
+  const within15 = assignedRecoveredCases.filter((c) => (c.recoveryMinutes ?? 9999) <= 15).length;
+  const within20 = assignedRecoveredCases.filter((c) => (c.recoveryMinutes ?? 9999) <= 20).length;
+  const within25 = assignedRecoveredCases.filter((c) => (c.recoveryMinutes ?? 9999) <= 25).length;
+  const within30 = assignedRecoveredCases.filter((c) => (c.recoveryMinutes ?? 9999) <= 30).length;
+  const within60 = assignedRecoveredCases.filter((c) => (c.recoveryMinutes ?? 9999) <= 60).length;
+  const after60 = assignedRecoveredCases.filter((c) => (c.recoveryMinutes ?? 0) > 60).length;
+  const ex5 = assignedCases.filter((c) => c.exclusiveBucket === "0\u20135 min").length;
+  const ex10 = assignedCases.filter((c) => c.exclusiveBucket === "Above 5\u201310 min").length;
+  const ex15 = assignedCases.filter((c) => c.exclusiveBucket === "Above 10\u201315 min").length;
+  const ex20 = assignedCases.filter((c) => c.exclusiveBucket === "Above 15\u201320 min").length;
+  const ex25 = assignedCases.filter((c) => c.exclusiveBucket === "Above 20\u201325 min").length;
+  const ex30 = assignedCases.filter((c) => c.exclusiveBucket === "Above 25\u201330 min").length;
+  const ex60 = assignedCases.filter((c) => c.exclusiveBucket === "Above 30\u201360 min").length;
+  const exAfter60 = assignedCases.filter((c) => c.exclusiveBucket === "Above 60 min").length;
+  const lostLeads = assignedCases.filter((c) => c.classification === "Lost").length;
+  const pendingRecovery = assignedCases.filter((c) => c.classification === "Pending").length;
+  const balanceRecovered = totalMissedCalls - lostLeads - pendingRecovery;
+  const recoveryRate = totalMissedCalls > 0 ? Number((assignedCasesRecovered / totalMissedCalls * 100).toFixed(1)) : 0;
+  const slaHits = assignedRecoveredCases.filter(
+    (c) => c.recoveryMinutes !== null && c.recoveryMinutes <= settings.slaThresholdMinutes
+  ).length;
+  const slaBreachedCount = assignedCases.filter((c) => c.slaBreached).length;
+  const slaAchievementRate = totalMissedCalls > 0 ? Number((slaHits / totalMissedCalls * 100).toFixed(1)) : 0;
+  const lostLeadRate = totalMissedCalls > 0 ? Number((lostLeads / totalMissedCalls * 100).toFixed(1)) : 0;
+  const recoveredByOthersCount = assignedCases.filter((c) => c.recoveredByDifferentAgent).length;
+  const recoveredForOthersCount = creditedRecoveries.filter(
+    (c) => c.leadOwner.toLowerCase() !== agentName.toLowerCase()
+  ).length;
+  const recTimes = assignedRecoveredCases.map((c) => c.recoveryMinutes).filter((v) => v !== null);
+  const avgRecoveryMinutes = recTimes.length > 0 ? Number((recTimes.reduce((s, v) => s + v, 0) / recTimes.length).toFixed(1)) : null;
+  const sufficientData = totalMissedCalls >= settings.minSampleForRanking;
+  return {
+    agentName,
+    extension,
+    isApprovedRoster,
+    totalCalls,
+    incomingMissedEvents,
+    incomingReceivedEvents,
+    outgoingConnectedEvents,
+    outgoingUnsuccessfulEvents,
+    totalMissedCalls,
+    uniqueCasesRecovered,
+    assignedCasesRecovered,
+    within5,
+    within10,
+    within15,
+    within20,
+    within25,
+    within30,
+    within60,
+    after60,
+    ex5,
+    ex10,
+    ex15,
+    ex20,
+    ex25,
+    ex30,
+    ex60,
+    exAfter60,
+    lostLeads,
+    pendingRecovery,
+    balanceRecovered,
+    recoveryRate,
+    slaAchievementRate,
+    slaBreachedCount,
+    recoveredByOthersCount,
+    recoveredForOthersCount,
+    avgRecoveryMinutes,
+    lostLeadRate,
+    overallScore: sufficientData ? computeWeightedScore(
+      recoveryRate,
+      slaAchievementRate,
+      avgRecoveryMinutes,
+      lostLeadRate,
+      settings.scoreWeights
+    ) : null,
+    sufficientData
+  };
+}
+function getPreviousPeriodDates(startDate, endDate, fallbackRecords = []) {
+  let sMs;
+  let eMs;
+  const parsed = istDateRangeToUtcMs(startDate, endDate);
+  if (parsed.startMs !== null && parsed.endMs !== null) {
+    sMs = parsed.startMs;
+    eMs = parsed.endMs;
+  } else if (fallbackRecords.length > 0) {
+    const times = fallbackRecords.map((r) => Date.parse(r.timestampIso));
+    sMs = Math.min(...times);
+    eMs = Math.max(...times);
+  } else {
+    eMs = Date.now();
+    sMs = eMs - 7 * 24 * 60 * 60 * 1e3;
+  }
+  const duration = Math.max(24 * 60 * 60 * 1e3, eMs - sMs + 1);
+  const prevEndMs = sMs - 1;
+  const prevStartMs = prevEndMs - duration + 1;
+  const sParts = toIstParts(new Date(sMs).toISOString());
+  const eParts = toIstParts(new Date(eMs).toISOString());
+  const psParts = toIstParts(new Date(prevStartMs).toISOString());
+  const peParts = toIstParts(new Date(prevEndMs).toISOString());
+  return {
+    activeLabel: `${sParts.displayDate} \u2013 ${eParts.displayDate} (IST)`,
+    prevLabel: `${psParts.displayDate} \u2013 ${peParts.displayDate}`,
+    prevStartDate: psParts.date,
+    prevEndDate: peParts.date
+  };
+}
+function shortAgentLabel(name) {
+  if (name === "Patient Care Coordinator") return "PCC";
+  if (name === "Dhananjay Bhardwaj") return "Dhananjay";
+  if (name === "Emergency EOK") return "Emerg. EOK";
+  if (name === "EOK Emergency") return "EOK Emerg.";
+  if (name === "Night Emergency") return "Night Emerg.";
+  if (name === "GK Landline 2") return "GK LL 2";
+  return name.split(" ")[0];
+}
+function buildHistoricalRollups(records, cases, mode, slaMinutes) {
+  const bucket = /* @__PURE__ */ new Map();
+  for (const r of records) {
+    const p = toIstParts(r.timestampIso);
+    const key = mode === "daily" ? p.date : mode === "weekly" ? p.weekKey : p.monthKey;
+    const label = mode === "daily" ? p.displayDate : mode === "weekly" ? `Wk of ${p.weekKey.slice(5)}` : p.monthLabel;
+    let entry = bucket.get(key);
+    if (!entry) {
+      entry = { label, totalCalls: 0, cases: [] };
+      bucket.set(key, entry);
+    }
+    entry.totalCalls++;
+  }
+  for (const c of cases) {
+    const p = toIstParts(c.missedCallIso);
+    const key = mode === "daily" ? p.date : mode === "weekly" ? p.weekKey : p.monthKey;
+    const label = mode === "daily" ? p.displayDate : mode === "weekly" ? `Wk of ${p.weekKey.slice(5)}` : p.monthLabel;
+    let entry = bucket.get(key);
+    if (!entry) {
+      entry = { label, totalCalls: 0, cases: [] };
+      bucket.set(key, entry);
+    }
+    entry.cases.push(c);
+  }
+  return Array.from(bucket.entries()).sort((a, b) => b[0].localeCompare(a[0])).map(([key, e]) => {
+    const totalMissed = e.cases.length;
+    const connected = e.cases.filter((c) => c.classification === "Recovered");
+    const lost = e.cases.filter((c) => c.classification === "Lost").length;
+    const pending = e.cases.filter((c) => c.classification === "Pending").length;
+    const slaHits = connected.filter(
+      (c) => c.recoveryMinutes !== null && c.recoveryMinutes <= slaMinutes
+    ).length;
+    const recTimes = connected.map((c) => c.recoveryMinutes).filter((v) => v !== null);
+    return {
+      key,
+      label: e.label,
+      totalCalls: e.totalCalls,
+      totalMissedCalls: totalMissed,
+      successfullyConnected: connected.length,
+      lostLeads: lost,
+      pendingVerification: pending,
+      recoveryRate: totalMissed > 0 ? Number((connected.length / totalMissed * 100).toFixed(1)) : 0,
+      avgRecoveryMinutes: recTimes.length > 0 ? Number((recTimes.reduce((s, v) => s + v, 0) / recTimes.length).toFixed(1)) : null,
+      slaCompliancePct: totalMissed > 0 ? Number((slaHits / totalMissed * 100).toFixed(1)) : 0
+    };
+  });
+}
+function buildDashboardPayload(allRecords, batches, overrides, mappings, settings, filters, nowMs = Date.now()) {
+  const { cases: allCases, matchedCallbackUids, totalMissedEvents } = buildAllMissedCallCases(
+    allRecords,
+    settings,
+    overrides,
+    nowMs,
+    mappings
+  );
+  const filteredRecords = filterRecords(allRecords, filters);
+  const filteredCases = filterCases(allCases, filters);
+  const periodInfo = getPreviousPeriodDates(filters.startDate, filters.endDate, allRecords);
+  const prevFilters = {
+    ...filters,
+    startDate: periodInfo.prevStartDate,
+    endDate: periodInfo.prevEndDate
+  };
+  const prevRecords = filterRecords(allRecords, prevFilters);
+  const prevCases = filterCases(allCases, prevFilters);
+  const curr = computeSummaryStats(filteredRecords, filteredCases, settings.slaThresholdMinutes);
+  const prev = computeSummaryStats(prevRecords, prevCases, settings.slaThresholdMinutes);
+  const exclusiveBuckets = EXCLUSIVE_BUCKETS.map((bucket) => {
+    const count = filteredCases.filter((c) => c.exclusiveBucket === bucket).length;
+    const percentage = filteredCases.length > 0 ? Number((count / filteredCases.length * 100).toFixed(1)) : 0;
+    return { bucket, count, percentage };
+  });
+  const cumulativeRecovery = [5, 10, 15, 20, 25, 30, 60].map((minutes) => {
+    const count = filteredCases.filter(
+      (c) => c.classification === "Recovered" && c.recoveryMinutes !== null && c.recoveryMinutes <= minutes
+    ).length;
+    const percentage = filteredCases.length > 0 ? Number((count / filteredCases.length * 100).toFixed(1)) : 0;
+    return { label: `Within ${minutes} min`, minutes, count, percentage };
+  });
+  const above60Count = filteredCases.filter((c) => c.exclusiveBucket === "Above 60 min").length;
+  const neverConnectedCount = curr.lostLeads + curr.pendingRecovery;
+  const legsByAgent = /* @__PURE__ */ new Map();
+  const extensionByAgent = /* @__PURE__ */ new Map();
+  const rosterFlagByAgent = /* @__PURE__ */ new Map();
+  const allFilteredLegs = [];
+  for (const name of APPROVED_AGENTS) {
+    legsByAgent.set(name, []);
+    rosterFlagByAgent.set(name, true);
+  }
+  for (const r of filteredRecords) {
+    const legs = expandRecordToLegs(r, mappings);
+    for (const leg of legs) {
+      allFilteredLegs.push(leg);
+      const list = legsByAgent.get(leg.displayName) ?? [];
+      list.push(leg);
+      legsByAgent.set(leg.displayName, list);
+      if (leg.extension && !extensionByAgent.has(leg.displayName)) {
+        extensionByAgent.set(leg.displayName, leg.extension);
+      }
+      if (!rosterFlagByAgent.has(leg.displayName)) {
+        rosterFlagByAgent.set(leg.displayName, leg.isApprovedRoster);
+      }
+    }
+  }
+  for (const c of filteredCases) {
+    if (!legsByAgent.has(c.leadOwner)) {
+      legsByAgent.set(c.leadOwner, []);
+      rosterFlagByAgent.set(c.leadOwner, !c.isUnmappedOwner);
+    }
+    if (c.connectedBy && !legsByAgent.has(c.connectedBy)) {
+      legsByAgent.set(c.connectedBy, []);
+      rosterFlagByAgent.set(c.connectedBy, APPROVED_LOOKUP.has(c.connectedBy.toLowerCase()));
+    }
+  }
+  const allAgentNames = Array.from(legsByAgent.keys());
+  const agentPerformance = allAgentNames.map(
+    (name) => computeAgentRow(
+      name,
+      extensionByAgent.get(name) ?? "",
+      rosterFlagByAgent.get(name) ?? false,
+      legsByAgent.get(name) ?? [],
+      filteredCases.filter((c) => c.leadOwner === name),
+      filteredCases,
+      settings
+    )
+  );
+  const teamTotal = {
+    agentName: "TEAM TOTAL",
+    extension: "",
+    isApprovedRoster: true,
+    totalCalls: agentPerformance.reduce((s, r) => s + r.totalCalls, 0),
+    incomingMissedEvents: agentPerformance.reduce((s, r) => s + r.incomingMissedEvents, 0),
+    incomingReceivedEvents: agentPerformance.reduce((s, r) => s + r.incomingReceivedEvents, 0),
+    outgoingConnectedEvents: agentPerformance.reduce((s, r) => s + r.outgoingConnectedEvents, 0),
+    outgoingUnsuccessfulEvents: agentPerformance.reduce((s, r) => s + r.outgoingUnsuccessfulEvents, 0),
+    totalMissedCalls: agentPerformance.reduce((s, r) => s + r.totalMissedCalls, 0),
+    uniqueCasesRecovered: agentPerformance.reduce((s, r) => s + r.uniqueCasesRecovered, 0),
+    assignedCasesRecovered: agentPerformance.reduce((s, r) => s + r.assignedCasesRecovered, 0),
+    within5: agentPerformance.reduce((s, r) => s + r.within5, 0),
+    within10: agentPerformance.reduce((s, r) => s + r.within10, 0),
+    within15: agentPerformance.reduce((s, r) => s + r.within15, 0),
+    within20: agentPerformance.reduce((s, r) => s + r.within20, 0),
+    within25: agentPerformance.reduce((s, r) => s + r.within25, 0),
+    within30: agentPerformance.reduce((s, r) => s + r.within30, 0),
+    within60: agentPerformance.reduce((s, r) => s + r.within60, 0),
+    after60: agentPerformance.reduce((s, r) => s + r.after60, 0),
+    ex5: agentPerformance.reduce((s, r) => s + r.ex5, 0),
+    ex10: agentPerformance.reduce((s, r) => s + r.ex10, 0),
+    ex15: agentPerformance.reduce((s, r) => s + r.ex15, 0),
+    ex20: agentPerformance.reduce((s, r) => s + r.ex20, 0),
+    ex25: agentPerformance.reduce((s, r) => s + r.ex25, 0),
+    ex30: agentPerformance.reduce((s, r) => s + r.ex30, 0),
+    ex60: agentPerformance.reduce((s, r) => s + r.ex60, 0),
+    exAfter60: agentPerformance.reduce((s, r) => s + r.exAfter60, 0),
+    lostLeads: agentPerformance.reduce((s, r) => s + r.lostLeads, 0),
+    pendingRecovery: agentPerformance.reduce((s, r) => s + r.pendingRecovery, 0),
+    balanceRecovered: agentPerformance.reduce((s, r) => s + r.balanceRecovered, 0),
+    recoveryRate: 0,
+    slaAchievementRate: 0,
+    slaBreachedCount: agentPerformance.reduce((s, r) => s + r.slaBreachedCount, 0),
+    recoveredByOthersCount: agentPerformance.reduce((s, r) => s + r.recoveredByOthersCount, 0),
+    recoveredForOthersCount: agentPerformance.reduce((s, r) => s + r.recoveredForOthersCount, 0),
+    avgRecoveryMinutes: null,
+    lostLeadRate: 0,
+    overallScore: null,
+    sufficientData: true
+  };
+  const allTeamRecTimes = filteredCases.filter((c) => c.classification === "Recovered" && c.recoveryMinutes !== null).map((c) => c.recoveryMinutes);
+  const teamSlaHits = filteredCases.filter(
+    (c) => c.classification === "Recovered" && c.recoveryMinutes !== null && c.recoveryMinutes <= settings.slaThresholdMinutes
+  ).length;
+  teamTotal.recoveryRate = teamTotal.totalMissedCalls > 0 ? Number((teamTotal.uniqueCasesRecovered / teamTotal.totalMissedCalls * 100).toFixed(1)) : 0;
+  teamTotal.slaAchievementRate = teamTotal.totalMissedCalls > 0 ? Number((teamSlaHits / teamTotal.totalMissedCalls * 100).toFixed(1)) : 0;
+  teamTotal.lostLeadRate = teamTotal.totalMissedCalls > 0 ? Number((teamTotal.lostLeads / teamTotal.totalMissedCalls * 100).toFixed(1)) : 0;
+  teamTotal.avgRecoveryMinutes = allTeamRecTimes.length > 0 ? Number((allTeamRecTimes.reduce((s, v) => s + v, 0) / allTeamRecTimes.length).toFixed(1)) : null;
+  const unassignedSummary = computeAgentRow(
+    "Non-Roster / Custom Agents",
+    "",
+    false,
+    allFilteredLegs.filter((leg) => !leg.isApprovedRoster),
+    filteredCases.filter((c) => c.isUnmappedOwner),
+    filteredCases,
+    settings
+  );
+  const hourlyMap = Array.from({ length: 24 }, (_, hour) => ({
+    hour: `${String(hour).padStart(2, "0")}:00`,
+    missed: 0,
+    recovered: 0,
+    totalCalls: 0
+  }));
+  for (const r of filteredRecords) hourlyMap[toIstParts(r.timestampIso).hour].totalCalls++;
+  for (const c of filteredCases) {
+    const h = toIstParts(c.missedCallIso).hour;
+    hourlyMap[h].missed++;
+    if (c.classification === "Recovered") hourlyMap[h].recovered++;
+  }
+  const dailyMap = /* @__PURE__ */ new Map();
+  for (const c of filteredCases) {
+    const p = toIstParts(c.missedCallIso);
+    let entry = dailyMap.get(p.date);
+    if (!entry) {
+      entry = {
+        date: p.date,
+        label: p.displayDate.slice(0, 6),
+        missed: 0,
+        recovered: 0,
+        lost: 0,
+        pending: 0,
+        slaHits: 0
+      };
+      dailyMap.set(p.date, entry);
+    }
+    entry.missed++;
+    if (c.classification === "Recovered") {
+      entry.recovered++;
+      if (c.withinSla) entry.slaHits++;
+    } else if (c.classification === "Lost") entry.lost++;
+    else entry.pending++;
+  }
+  const dailyTrend = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date)).map((d) => ({
+    date: d.date,
+    label: d.label,
+    missed: d.missed,
+    recovered: d.recovered,
+    lost: d.lost,
+    pending: d.pending,
+    slaPct: d.missed > 0 ? Number((d.slaHits / d.missed * 100).toFixed(1)) : 0
+  }));
+  const repeatPhoneMap = /* @__PURE__ */ new Map();
+  for (const c of filteredCases) {
+    const eventCount = 1 + c.repeatMissedCalls;
+    let entry = repeatPhoneMap.get(c.phoneNormalized);
+    if (!entry) {
+      entry = {
+        phoneNormalized: c.phoneNormalized,
+        phoneDisplay: c.phoneDisplay,
+        contactName: c.contactName,
+        totalMissedCalls: eventCount,
+        firstMissedIso: c.missedCallIso,
+        lastMissedIso: c.lastMissedCallIso,
+        totalCallbackAttempts: c.callbackAttempts,
+        successfulConnections: c.classification === "Recovered" ? 1 : 0,
+        successfullyConnected: c.classification === "Recovered",
+        assignedAgent: c.leadOwner,
+        currentStatus: c.classification
+      };
+      repeatPhoneMap.set(c.phoneNormalized, entry);
+    } else {
+      entry.totalMissedCalls += eventCount;
+      entry.totalCallbackAttempts += c.callbackAttempts;
+      if (c.classification === "Recovered") {
+        entry.successfulConnections++;
+        entry.successfullyConnected = true;
+      }
+      if (Date.parse(c.missedCallIso) < Date.parse(entry.firstMissedIso)) {
+        entry.firstMissedIso = c.missedCallIso;
+      }
+      if (Date.parse(c.lastMissedCallIso) > Date.parse(entry.lastMissedIso)) {
+        entry.lastMissedIso = c.lastMissedCallIso;
+        entry.assignedAgent = c.leadOwner;
+        entry.currentStatus = c.classification;
+      }
+    }
+  }
+  const repeatCallers = Array.from(repeatPhoneMap.values()).map((e) => {
+    const f = toIstParts(e.firstMissedIso);
+    const l = toIstParts(e.lastMissedIso);
+    const category = e.totalMissedCalls <= 1 ? "1 missed call" : e.totalMissedCalls <= 3 ? "2\u20133 missed calls" : e.totalMissedCalls <= 5 ? "4\u20135 missed calls" : "More than 5 missed calls";
+    return {
+      ...e,
+      firstMissedLabel: `${f.displayDate} ${f.displayTime}`,
+      lastMissedLabel: `${l.displayDate} ${l.displayTime}`,
+      category
+    };
+  }).sort((a, b) => b.totalMissedCalls - a.totalMissedCalls);
+  const repeatCategories = [
+    "1 missed call",
+    "2\u20133 missed calls",
+    "4\u20135 missed calls",
+    "More than 5 missed calls"
+  ].map((label) => ({
+    label,
+    count: repeatCallers.filter((r) => r.category === label).length
+  }));
+  const recoveredWithinSla = filteredCases.filter((c) => c.withinSla).length;
+  const recoveredAfterSla = filteredCases.filter(
+    (c) => c.classification === "Recovered" && !c.withinSla
+  ).length;
+  const currentlyBreaching = filteredCases.filter(
+    (c) => c.classification !== "Recovered" && c.elapsedMinutes > settings.slaThresholdMinutes
+  ).length;
+  const stillPendingWithinSla = filteredCases.filter(
+    (c) => c.classification === "Pending" && c.elapsedMinutes <= settings.slaThresholdMinutes
+  ).length;
+  const awaitingCallback = filteredCases.filter(
+    (c) => c.classification !== "Recovered" && c.callbackAttempts === 0
+  ).length;
+  const attemptedNotConnected = filteredCases.filter(
+    (c) => c.classification !== "Recovered" && c.callbackAttempts > 0
+  ).length;
+  const repeatCustomerCount = filteredCases.filter((c) => c.repeatMissedCalls > 0).length;
+  const ageingBreakdown = AGEING_CATEGORIES.map((category) => ({
+    category,
+    count: filteredCases.filter((c) => c.ageingCategory === category).length
+  }));
+  const unmappedMap = /* @__PURE__ */ new Map();
+  let invalidPhoneCount = 0;
+  let missingTimestampCount = 0;
+  let unmatchedCallbacks = 0;
+  for (const r of allRecords) {
+    if (!r.phoneNormalized || r.phoneNormalized.length < 7) invalidPhoneCount++;
+    if (!r.timestampIso || Number.isNaN(Date.parse(r.timestampIso))) missingTimestampCount++;
+    if (isOutgoingCallEvent(r) && !matchedCallbackUids.has(r.uid)) unmatchedCallbacks++;
+    for (const leg of expandRecordToLegs(r, mappings)) {
+      if (!leg.isApprovedRoster && leg.displayName !== "Unassigned") {
+        const raw = leg.displayName.trim();
+        if (!raw) continue;
+        const key = raw.toLowerCase();
+        const prevEntry = unmappedMap.get(key);
+        if (!prevEntry) {
+          unmappedMap.set(key, { rawName: raw, count: 1, lastSeenIso: r.timestampIso });
+        } else {
+          prevEntry.count++;
+          if (Date.parse(r.timestampIso) > Date.parse(prevEntry.lastSeenIso)) {
+            prevEntry.lastSeenIso = r.timestampIso;
+          }
+        }
+      }
+    }
+  }
+  const exclusiveSum = exclusiveBuckets.reduce((s, b) => s + b.count, 0);
+  return {
+    activePeriodLabel: periodInfo.activeLabel,
+    previousPeriodLabel: periodInfo.prevLabel,
+    observationWindowNote: `Callbacks tracked up to ${settings.observationWindowHours}h after missed call (cases beyond selected date still resolve recovery).`,
+    timezone: "Asia/Kolkata",
+    hasSampleData: batches.some((b) => b.fileType === "sample_seed"),
+    totalStoredRecords: allRecords.length,
+    settings,
+    kpis: {
+      totalCalls: buildMetric(
+        curr.totalCalls,
+        prev.totalCalls,
+        "Total incoming and outgoing call events in the selected reporting period."
+      ),
+      totalMissedCalls: buildMetric(
+        curr.totalMissedCalls,
+        prev.totalMissedCalls,
+        "Unique missed-call cases identified by normalized Phone Number + Lead Owner."
+      ),
+      successfullyConnected: buildMetric(
+        curr.successfullyConnected,
+        prev.successfullyConnected,
+        "Unique missed-call cases with a verified subsequent successful connection.",
+        curr.recoveryRate,
+        prev.recoveryRate
+      ),
+      lostLeads: buildMetric(
+        curr.lostLeads,
+        prev.lostLeads,
+        `Unconnected missed-call cases older than the ${settings.observationWindowHours}-hour observation window.`,
+        curr.lostLeadRate,
+        prev.lostLeadRate
+      ),
+      pendingRecovery: buildMetric(
+        curr.pendingRecovery,
+        prev.pendingRecovery,
+        `Unconnected cases still awaiting verification within the ${settings.observationWindowHours}-hour window.`,
+        curr.totalMissedCalls > 0 ? curr.pendingRecovery / curr.totalMissedCalls * 100 : 0,
+        prev.totalMissedCalls > 0 ? prev.pendingRecovery / prev.totalMissedCalls * 100 : 0
+      ),
+      balanceRecovered: buildMetric(
+        curr.balanceRecovered,
+        prev.balanceRecovered,
+        "Total Missed Calls \u2212 Lost Leads \u2212 Pending Verification. Must equal Successfully Connected.",
+        curr.recoveryRate,
+        prev.recoveryRate
+      ),
+      recoveryRate: buildMetric(
+        curr.recoveryRate,
+        prev.recoveryRate,
+        "Successfully Connected \xF7 Total Missed Calls \xD7 100."
+      ),
+      lostLeadRate: buildMetric(
+        curr.lostLeadRate,
+        prev.lostLeadRate,
+        "Lost Leads \xF7 Total Missed Calls \xD7 100."
+      ),
+      avgRecoveryTime: buildMetric(
+        curr.avgRecoveryTime,
+        prev.avgRecoveryTime,
+        "Mean time (minutes) from first missed call to first successful connection."
+      ),
+      medianRecoveryTime: buildMetric(
+        curr.medianRecoveryTime,
+        prev.medianRecoveryTime,
+        "Median time (minutes) from first missed call to first successful connection."
+      ),
+      slaAchievement: buildMetric(
+        curr.withinSlaCount,
+        prev.withinSlaCount,
+        `Missed calls successfully connected within ${settings.slaThresholdMinutes} minutes.`,
+        curr.slaRate,
+        prev.slaRate
+      )
+    },
+    exclusiveBuckets,
+    cumulativeRecovery,
+    secondaryRecovery: {
+      above60Count,
+      above60Pct: curr.totalMissedCalls > 0 ? Number((above60Count / curr.totalMissedCalls * 100).toFixed(1)) : 0,
+      neverConnectedCount,
+      neverConnectedPct: curr.totalMissedCalls > 0 ? Number((neverConnectedCount / curr.totalMissedCalls * 100).toFixed(1)) : 0,
+      averageMinutes: Number(curr.avgRecoveryTime.toFixed(1)),
+      medianMinutes: Number(curr.medianRecoveryTime.toFixed(1))
+    },
+    agentPerformance,
+    teamTotal,
+    unassignedSummary,
+    charts: {
+      overallRecovery: [
+        {
+          name: "Selected Period",
+          connected: curr.successfullyConnected,
+          lost: curr.lostLeads,
+          pending: curr.pendingRecovery
+        },
+        {
+          name: "Previous Period",
+          connected: prev.successfullyConnected,
+          lost: prev.lostLeads,
+          pending: prev.pendingRecovery
+        }
+      ],
+      recoveryDistribution: exclusiveBuckets.filter((b) => b.bucket !== "Lost" && b.bucket !== "Pending").map((b) => ({ bucket: b.bucket.replace("Above ", ""), count: b.count })),
+      agentMissedCalls: agentPerformance.map((a) => ({
+        agent: shortAgentLabel(a.agentName),
+        fullName: a.agentName,
+        missed: a.totalMissedCalls
+      })),
+      agentRecoveryComparison: agentPerformance.map((a) => ({
+        agent: shortAgentLabel(a.agentName),
+        fullName: a.agentName,
+        totalMissed: a.totalMissedCalls,
+        recovered: a.balanceRecovered,
+        lost: a.lostLeads,
+        pending: a.pendingRecovery
+      })),
+      hourlyTrend: hourlyMap,
+      recoveryRateByAgent: agentPerformance.map((a) => ({
+        agent: shortAgentLabel(a.agentName),
+        fullName: a.agentName,
+        rate: a.recoveryRate,
+        slaRate: a.slaAchievementRate,
+        missed: a.totalMissedCalls
+      })),
+      dailyTrend,
+      slaSplit: [
+        { name: "Within SLA", value: recoveredWithinSla, fill: "#16a34a" },
+        { name: "SLA Breached (Recovered)", value: recoveredAfterSla, fill: "#ea580c" },
+        { name: "SLA Breached (Open/Lost)", value: currentlyBreaching, fill: "#dc2626" },
+        { name: "Pending (In SLA)", value: stillPendingWithinSla, fill: "#94a3b8" }
+      ],
+      repeatSummary: {
+        uniqueNumbers: repeatCallers.length,
+        repeatCallers: repeatCallers.filter((r) => r.totalMissedCalls > 1).length,
+        totalRepeatEvents: repeatCallers.reduce(
+          (s, r) => s + Math.max(0, r.totalMissedCalls - 1),
+          0
+        ),
+        categories: repeatCategories,
+        topNumbers: repeatCallers.slice(0, 8).map((r) => ({
+          phoneDisplay: r.phoneDisplay,
+          phoneNormalized: r.phoneNormalized,
+          totalMissedCalls: r.totalMissedCalls,
+          callbackAttempts: r.totalCallbackAttempts,
+          connected: r.successfullyConnected,
+          assignedAgent: r.assignedAgent,
+          status: r.currentStatus
+        }))
+      }
+    },
+    sla: {
+      thresholdMinutes: settings.slaThresholdMinutes,
+      recoveredWithinSla,
+      recoveredAfterSla,
+      currentlyBreaching,
+      stillPendingWithinSla,
+      slaAchievementPct: Number(curr.slaRate.toFixed(1)),
+      breaches: filteredCases.filter((c) => c.slaBreached).sort((a, b) => b.elapsedMinutes - a.elapsedMinutes).slice(0, 120)
+    },
+    callbackSummary: {
+      awaitingCallback,
+      attemptedNotConnected,
+      slaBreached: filteredCases.filter((c) => c.slaBreached).length,
+      recovered: curr.successfullyConnected,
+      lost: curr.lostLeads,
+      repeatCustomer: repeatCustomerCount,
+      ageingBreakdown
+    },
+    historical: {
+      daily: buildHistoricalRollups(filteredRecords, filteredCases, "daily", settings.slaThresholdMinutes),
+      weekly: buildHistoricalRollups(filteredRecords, filteredCases, "weekly", settings.slaThresholdMinutes),
+      monthly: buildHistoricalRollups(allRecords, allCases, "monthly", settings.slaThresholdMinutes)
+    },
+    repeatCallers,
+    dataQuality: {
+      totalCallRecords: allRecords.length,
+      totalMissedCases: allCases.length,
+      totalMissedEvents,
+      totalCallbackAttempts: allCases.reduce((s, c) => s + c.callbackAttempts, 0),
+      totalSuccessfulRecoveries: allCases.filter((c) => c.classification === "Recovered").length,
+      unmatchedCallbacks,
+      balanceCheckPassed: curr.balanceRecovered === curr.successfullyConnected,
+      expectedBalance: curr.balanceRecovered,
+      actualConnected: curr.successfullyConnected,
+      discrepancy: curr.balanceRecovered - curr.successfullyConnected,
+      exclusiveSumPassed: exclusiveSum === filteredCases.length,
+      exclusiveSum,
+      eventReconciliation: (() => {
+        const totalCallEvents = allFilteredLegs.length;
+        const filteredMissedEvents = allFilteredLegs.filter(
+          (l) => l.direction === "incoming" && l.outcome === "missed"
+        ).length;
+        return {
+          totalCallEvents,
+          sumAgentCallEvents: teamTotal.totalCalls,
+          totalMissedEvents: filteredMissedEvents,
+          sumAgentMissedEvents: teamTotal.incomingMissedEvents,
+          incomingReceivedEvents: teamTotal.incomingReceivedEvents,
+          outgoingConnectedEvents: teamTotal.outgoingConnectedEvents,
+          outgoingUnsuccessfulEvents: teamTotal.outgoingUnsuccessfulEvents,
+          passed: totalCallEvents === teamTotal.totalCalls && filteredMissedEvents === teamTotal.incomingMissedEvents
+        };
+      })(),
+      recoveryReconciliation: {
+        uniqueMissedCases: filteredCases.length,
+        uniqueRecoveredCases: curr.successfullyConnected,
+        uniqueLostCases: curr.lostLeads,
+        pendingVerificationCases: curr.pendingRecovery,
+        sumOutcomeCases: curr.successfullyConnected + curr.lostLeads + curr.pendingRecovery,
+        sumAgentAssignedCases: teamTotal.totalMissedCalls,
+        sumAgentCreditedRecoveries: teamTotal.uniqueCasesRecovered,
+        passed: filteredCases.length === curr.successfullyConnected + curr.lostLeads + curr.pendingRecovery && teamTotal.totalMissedCalls === filteredCases.length && teamTotal.uniqueCasesRecovered === curr.successfullyConnected
+      },
+      unmappedAgents: Array.from(unmappedMap.values()).sort((a, b) => b.count - a.count),
+      unassignedMissedCount: allCases.filter((c) => c.isUnmappedOwner).length,
+      invalidPhoneCount,
+      missingTimestampCount,
+      duplicatePreventedTotal: batches.reduce((s, b) => s + b.duplicateRows, 0),
+      activeMappings: mappings
+    }
+  };
+}
+
+// server/importParser.ts
+var CALL_RECORD_FIELDS = [
+  "uid",
+  "event",
+  "type",
+  "status",
+  "from",
+  "name",
+  "country",
+  "state",
+  "duration",
+  "timestamp",
+  "userDetail",
+  "department",
+  "logSource",
+  "note"
+];
+var MISSED_DETAIL_FIELDS = [
+  "missedCallDate",
+  "phoneNumber",
+  "leadOwner",
+  "missedBy",
+  "connectedDate",
+  "connectedStatus",
+  "connectedBy"
+];
+var HEADER_SYNONYMS = {
+  uid: ["uid", "call id", "call_id", "callid", "id", "reference id", "ref id"],
+  event: ["event", "call event", "action"],
+  type: ["type", "call type", "direction", "call direction"],
+  status: ["status", "call status", "disposition"],
+  from: ["from", "phone", "phone number", "caller", "number", "mobile", "contact number", "customer number"],
+  name: ["name", "caller name", "contact name", "customer name", "client name"],
+  country: ["country"],
+  state: ["state", "circle", "region"],
+  duration: ["duration (in seconds)", "duration", "duration_seconds", "call duration", "talk time", "sec"],
+  timestamp: ["timestamp", "date", "time", "date & time", "datetime", "call time", "created at", "start time"],
+  userDetail: ["user detail", "user_detail", "agent", "agent name", "user", "handled by", "assigned to", "owner"],
+  department: ["department", "dept", "team", "queue", "group"],
+  logSource: ["log source", "log_source", "source", "channel"],
+  note: ["any note", "note", "notes", "remarks", "comment", "comments"],
+  // Missed Call Details fields
+  missedCallDate: ["missed call date", "missed date", "missed_call_date", "missed time", "first missed", "missed at"],
+  phoneNumber: ["phone number", "phone", "mobile", "number", "from", "contact number", "customer number"],
+  leadOwner: ["lead owner", "lead_owner", "owner", "assigned agent", "agent", "agent name"],
+  missedBy: ["missed by", "missed_by", "ringing agent", "user detail"],
+  connectedDate: ["connected date", "connected_date", "callback date", "connected time", "recovered date"],
+  connectedStatus: ["connected status", "connected_status", "recovery status", "callback status", "status"],
+  connectedBy: ["connected by", "connected_by", "recovered by", "callback agent"]
+};
+function sanitizeCell(val) {
+  if (val === null || val === void 0) return "";
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    return val.toISOString();
+  }
+  return String(val).trim();
+}
+function parseUploadedBuffer(buffer, fileName) {
+  const lowerName = fileName.toLowerCase();
+  const isExcel = lowerName.endsWith(".xlsx") || lowerName.endsWith(".xls");
+  let headers = [];
+  let rows = [];
+  if (isExcel) {
+    const wb = XLSX.read(buffer, { type: "buffer", cellDates: true });
+    const firstSheetName = wb.SheetNames[0];
+    if (!firstSheetName) {
+      throw new Error("The uploaded Excel workbook contains no sheets.");
+    }
+    const sheet = wb.Sheets[firstSheetName];
+    const jsonRows = XLSX.utils.sheet_to_json(sheet, {
+      defval: "",
+      raw: false
+    });
+    if (jsonRows.length > 0) {
+      headers = Object.keys(jsonRows[0]).map((h) => h.trim()).filter(Boolean);
+      rows = jsonRows.map((row) => {
+        const clean = {};
+        for (const h of headers) {
+          clean[h] = sanitizeCell(row[h]);
+        }
+        return clean;
+      });
+    }
+  } else {
+    const text = buffer.toString("utf-8").replace(/^\uFEFF/, "");
+    const parsed = Papa.parse(text, {
+      header: true,
+      skipEmptyLines: "greedy",
+      transformHeader: (h) => h.trim()
+    });
+    if (parsed.errors.length > 0 && parsed.data.length === 0) {
+      throw new Error(`Unable to parse CSV file: ${parsed.errors[0].message}`);
+    }
+    headers = (parsed.meta.fields ?? []).map((h) => h.trim()).filter(Boolean);
+    rows = parsed.data.map((row) => {
+      const clean = {};
+      for (const h of headers) {
+        clean[h] = sanitizeCell(row[h]);
+      }
+      return clean;
+    });
+  }
+  const headerLowerSet = headers.map((h) => h.toLowerCase());
+  const looksLikeMissedDetails = headerLowerSet.some((h) => h.includes("missed call date") || h.includes("lead owner") || h.includes("missed by")) || headerLowerSet.some((h) => h.includes("connected status") || h.includes("connected by"));
+  const detectedType = looksLikeMissedDetails ? "missed_call_details" : "call_records";
+  const suggestedMapping = autoMapHeaders(headers, detectedType);
+  return {
+    format: isExcel ? "xlsx" : "csv",
+    detectedType,
+    headers,
+    rows,
+    suggestedMapping
+  };
+}
+function autoMapHeaders(headers, fileType) {
+  const fields = fileType === "missed_call_details" ? MISSED_DETAIL_FIELDS : CALL_RECORD_FIELDS;
+  const mapping = {};
+  const lowerHeaders = headers.map((h) => ({ raw: h, lower: h.toLowerCase().trim() }));
+  for (const field of fields) {
+    const syns = HEADER_SYNONYMS[field] ?? [field.toLowerCase()];
+    let found = lowerHeaders.find((h) => syns.includes(h.lower));
+    if (!found) {
+      found = lowerHeaders.find((h) => syns.some((s) => h.lower.includes(s)));
+    }
+    if (found) {
+      mapping[field] = found.raw;
+    }
+  }
+  return mapping;
+}
+function parseFlexibleTimestamp(raw) {
+  const str = (raw ?? "").trim();
+  if (!str) return null;
+  if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
+    const hasTz = /[zZ]|[+-]\d{2}:?\d{2}$/.test(str);
+    const candidate = hasTz ? str : `${str.replace(" ", "T")}+05:30`;
+    const ms = Date.parse(candidate);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+  const dmy = str.match(
+    /^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})(?:[,\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?$/i
+  );
+  if (dmy) {
+    const day = Number(dmy[1]);
+    const month = Number(dmy[2]);
+    let year = Number(dmy[3]);
+    if (year < 100) year += 2e3;
+    let hour = Number(dmy[4] ?? 0);
+    const min = Number(dmy[5] ?? 0);
+    const sec = Number(dmy[6] ?? 0);
+    const ampm = dmy[7]?.toUpperCase();
+    if (ampm === "PM" && hour < 12) hour += 12;
+    if (ampm === "AM" && hour === 12) hour = 0;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      const isoIst = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}+05:30`;
+      const ms = Date.parse(isoIst);
+      if (Number.isFinite(ms)) return new Date(ms).toISOString();
+    }
+  }
+  const fallbackMs = Date.parse(str);
+  if (Number.isFinite(fallbackMs)) return new Date(fallbackMs).toISOString();
+  return null;
+}
+function buildRecordsFromParsedRows(rows, fileType, mapping, batchId, existingMappings, existingUids) {
+  const records = [];
+  const seenUids = new Set(existingUids);
+  const unmappedSet = /* @__PURE__ */ new Set();
+  const validationErrors = [];
+  let invalidRows = 0;
+  let duplicateInFileOrDb = 0;
+  let failedRows = 0;
+  const createdAt = (/* @__PURE__ */ new Date()).toISOString();
+  const pick = (row, field) => {
+    const col = mapping[field];
+    if (!col) return "";
+    return (row[col] ?? "").trim();
+  };
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    try {
+      if (fileType === "missed_call_details") {
+        const phoneRaw = pick(row, "phoneNumber");
+        const phoneNormalized = normalizePhone(phoneRaw);
+        const missedIso = parseFlexibleTimestamp(pick(row, "missedCallDate"));
+        if (!phoneNormalized || phoneNormalized.length < 7) {
+          invalidRows++;
+          if (validationErrors.length < 25) {
+            validationErrors.push({ rowNumber: i + 2, reason: "Invalid or missing phone number" });
+          }
+          continue;
+        }
+        if (!missedIso) {
+          invalidRows++;
+          if (validationErrors.length < 25) {
+            validationErrors.push({ rowNumber: i + 2, reason: "Invalid or missing Missed Call Date" });
+          }
+          continue;
+        }
+        const leadOwnerRaw = pick(row, "leadOwner") || pick(row, "missedBy");
+        const missedBy = pick(row, "missedBy") || leadOwnerRaw;
+        const connectedDateIso = parseFlexibleTimestamp(pick(row, "connectedDate"));
+        const connectedStatusRaw = pick(row, "connectedStatus") || (connectedDateIso ? "Connected" : "Not Connected");
+        const connectedByRaw = pick(row, "connectedBy");
+        const deterministicUid = `MCD-${crypto.createHash("sha1").update(`${phoneNormalized}|${missedIso}|${leadOwnerRaw.toLowerCase()}`).digest("hex").slice(0, 18)}`;
+        if (seenUids.has(deterministicUid)) {
+          duplicateInFileOrDb++;
+          continue;
+        }
+        seenUids.add(deterministicUid);
+        const resolved = resolveCanonicalAgent(leadOwnerRaw, existingMappings);
+        const parsedDetail = parseUserDetail(missedBy || leadOwnerRaw);
+        for (const leg of parseUserDetailLegs(missedBy || leadOwnerRaw)) {
+          if (leg.agentName !== "Unassigned" && resolveCanonicalAgent(leg.rawSegment, existingMappings).isUnmapped) {
+            unmappedSet.add(leg.agentName);
+          }
+        }
+        records.push({
+          uid: deterministicUid,
+          importBatchId: batchId,
+          event: "Missed Call",
+          callType: "incoming",
+          status: "missed",
+          phoneRaw: phoneRaw || phoneNormalized,
+          phoneNormalized,
+          contactName: "",
+          country: "India",
+          state: "",
+          durationSeconds: 0,
+          timestampIso: missedIso,
+          userDetail: missedBy,
+          agentRaw: leadOwnerRaw,
+          agentCanonical: resolved.canonical,
+          agentExtension: parsedDetail.extension,
+          isUnmappedAgent: resolved.isUnmapped,
+          department: resolved.canonical ? inferDefaultDepartment(resolved.canonical) : "General",
+          logSource: "Missed Call Details Import",
+          note: "",
+          sourceKind: "missed_call_detail",
+          leadOwnerRaw,
+          connectedDateIso,
+          connectedStatusRaw,
+          connectedByRaw,
+          createdAt
+        });
+      } else {
+        const phoneRaw = pick(row, "from");
+        const phoneNormalized = normalizePhone(phoneRaw);
+        const timestampIso = parseFlexibleTimestamp(pick(row, "timestamp"));
+        if (!phoneNormalized || phoneNormalized.length < 7) {
+          invalidRows++;
+          if (validationErrors.length < 25) {
+            validationErrors.push({ rowNumber: i + 2, reason: "Invalid or missing phone number" });
+          }
+          continue;
+        }
+        if (!timestampIso) {
+          invalidRows++;
+          if (validationErrors.length < 25) {
+            validationErrors.push({ rowNumber: i + 2, reason: "Invalid or missing timestamp" });
+          }
+          continue;
+        }
+        const rawUid = pick(row, "uid");
+        const event = pick(row, "event") || "Call";
+        const callType = pick(row, "type") || "incoming";
+        const status = pick(row, "status") || "connected";
+        const agentRaw = pick(row, "userDetail");
+        const uid = rawUid || `MO-${crypto.createHash("sha1").update(`${phoneNormalized}|${timestampIso}|${event}|${callType}|${status}|${agentRaw}`).digest("hex").slice(0, 18)}`;
+        if (seenUids.has(uid)) {
+          duplicateInFileOrDb++;
+          continue;
+        }
+        seenUids.add(uid);
+        const resolved = resolveCanonicalAgent(agentRaw, existingMappings);
+        const parsedDetail = parseUserDetail(agentRaw);
+        for (const leg of parseUserDetailLegs(agentRaw)) {
+          if (leg.agentName !== "Unassigned" && resolveCanonicalAgent(leg.rawSegment, existingMappings).isUnmapped) {
+            unmappedSet.add(leg.agentName);
+          }
+        }
+        const durParsed = Number.parseFloat(pick(row, "duration").replace(/[^\d.]/g, ""));
+        const durationSeconds = Number.isFinite(durParsed) && durParsed >= 0 ? Math.round(durParsed) : 0;
+        const deptRaw = pick(row, "department");
+        const department = deptRaw || (resolved.canonical ? inferDefaultDepartment(resolved.canonical) : "General");
+        records.push({
+          uid,
+          importBatchId: batchId,
+          event,
+          callType,
+          status,
+          phoneRaw: phoneRaw || phoneNormalized,
+          phoneNormalized,
+          contactName: pick(row, "name"),
+          country: pick(row, "country") || "India",
+          state: pick(row, "state"),
+          durationSeconds,
+          timestampIso,
+          userDetail: agentRaw,
+          agentRaw,
+          agentCanonical: resolved.canonical,
+          agentExtension: parsedDetail.extension,
+          isUnmappedAgent: resolved.isUnmapped,
+          department,
+          logSource: pick(row, "logSource") || "MyOperator",
+          note: pick(row, "note"),
+          sourceKind: "call_record",
+          leadOwnerRaw: agentRaw,
+          connectedDateIso: null,
+          connectedStatusRaw: "",
+          connectedByRaw: "",
+          createdAt
+        });
+      }
+    } catch {
+      failedRows++;
+      if (validationErrors.length < 25) {
+        validationErrors.push({ rowNumber: i + 2, reason: "Unexpected error while parsing row" });
+      }
+    }
+  }
+  return {
+    records,
+    invalidRows,
+    duplicateInFileOrDb,
+    failedRows,
+    unmappedAgents: Array.from(unmappedSet).sort(),
+    validationErrors
+  };
+}
+
+// server/sampleData.ts
+function seededRandom(seed) {
+  let s = seed % 2147483647;
+  if (s <= 0) s += 2147483646;
+  return () => {
+    s = s * 16807 % 2147483647;
+    return (s - 1) / 2147483646;
+  };
+}
+var CONTACT_NAMES = [
+  "Rohan Sharma",
+  "Priya Nair",
+  "Amit Verma",
+  "Neha Kapoor",
+  "Siddharth Malhotra",
+  "Ananya Iyer",
+  "Karan Mehta",
+  "Divya Joshi",
+  "Rajesh Khanna",
+  "Sneha Gupta",
+  "Vikram Desai",
+  "Meera Krishnan",
+  "Arvind Patel",
+  "Pooja Bhatia",
+  "Suresh Reddy",
+  "Kavita Menon",
+  "Manish Tiwari",
+  "Ritu Chauhan",
+  "Gaurav Arora",
+  "Nisha Agarwal"
+];
+var UNMAPPED_RAW_AGENTS = ["Front Desk Temp", "Ext-209 Overflow"];
+function generateSampleDataset(nowMs = Date.now()) {
+  const rand = seededRandom(20261231);
+  const batchId = "batch-sample-maxpetz-001";
+  const records = [];
+  const createdAt = new Date(nowMs).toISOString();
+  const phones = [];
+  for (let i = 0; i < 165; i++) {
+    const prefix = ["98", "99", "97", "96", "95", "93", "88", "70", "81"][Math.floor(rand() * 9)];
+    const tail = String(1e7 + Math.floor(rand() * 89999999));
+    const phone = `${prefix}${tail}`;
+    const stateList = ["Delhi", "Haryana", "Uttar Pradesh", "Telangana", "Maharashtra"];
+    phones.push({
+      phone,
+      name: CONTACT_NAMES[i % CONTACT_NAMES.length],
+      state: stateList[i % stateList.length]
+    });
+  }
+  let uidCounter = 1;
+  const nextUid = () => `MO-${batchId}-${String(uidCounter++).padStart(5, "0")}`;
+  const totalDays = 28;
+  for (let d = 0; d < totalDays; d++) {
+    const dayBaseMs = nowMs - d * 24 * 60 * 60 * 1e3;
+    const missedPerDay = d === 0 ? 18 : d < 7 ? 16 : 12;
+    const answeredPerDay = d < 7 ? 24 : 18;
+    for (let a = 0; a < answeredPerDay; a++) {
+      const agent = APPROVED_AGENTS[Math.floor(rand() * APPROVED_AGENTS.length)];
+      const contact = phones[Math.floor(rand() * phones.length)];
+      const hourOffset = Math.floor(rand() * 20) + 1;
+      const tsMs = Math.min(nowMs - 6e4, dayBaseMs - hourOffset * 36e5 + Math.floor(rand() * 35e5));
+      records.push({
+        uid: nextUid(),
+        importBatchId: batchId,
+        event: "Incoming Call",
+        callType: "incoming",
+        status: "connected",
+        phoneRaw: `+91 ${contact.phone}`,
+        phoneNormalized: normalizePhone(contact.phone),
+        contactName: contact.name,
+        country: "India",
+        state: contact.state,
+        durationSeconds: 45 + Math.floor(rand() * 260),
+        timestampIso: new Date(tsMs).toISOString(),
+        userDetail: agent,
+        agentRaw: agent,
+        agentCanonical: agent,
+        isUnmappedAgent: false,
+        department: inferDefaultDepartment(agent),
+        logSource: "MyOperator IVR",
+        note: "Routine veterinary inquiry answered.",
+        sourceKind: "call_record",
+        leadOwnerRaw: agent,
+        connectedDateIso: null,
+        connectedStatusRaw: "",
+        connectedByRaw: "",
+        createdAt
+      });
+    }
+    for (let m = 0; m < missedPerDay; m++) {
+      const isRepeat = rand() < 0.28;
+      const contact = isRepeat ? phones[Math.floor(rand() * 22)] : phones[22 + Math.floor(rand() * (phones.length - 22))];
+      const useUnmapped = rand() < 0.035;
+      const agentRaw = useUnmapped ? UNMAPPED_RAW_AGENTS[Math.floor(rand() * UNMAPPED_RAW_AGENTS.length)] : APPROVED_AGENTS[Math.floor(rand() * APPROVED_AGENTS.length)];
+      const agentCanonical = useUnmapped ? null : agentRaw;
+      const dept = useUnmapped ? "General" : inferDefaultDepartment(agentRaw);
+      const maxHoursBack = d === 0 ? 18 : 23;
+      const minsBack = Math.floor(rand() * maxHoursBack * 60) + (d === 0 ? 3 : 10);
+      const missedMs = Math.max(nowMs - totalDays * 864e5, dayBaseMs - minsBack * 6e4);
+      records.push({
+        uid: nextUid(),
+        importBatchId: batchId,
+        event: "Missed Call",
+        callType: "incoming",
+        status: rand() < 0.7 ? "missed" : "no answer",
+        phoneRaw: `+91 ${contact.phone}`,
+        phoneNormalized: normalizePhone(contact.phone),
+        contactName: contact.name,
+        country: "India",
+        state: contact.state,
+        durationSeconds: 0,
+        timestampIso: new Date(missedMs).toISOString(),
+        userDetail: agentRaw,
+        agentRaw,
+        agentCanonical,
+        isUnmappedAgent: useUnmapped,
+        department: dept,
+        logSource: "MyOperator IVR",
+        note: dept === "Emergency" ? "Urgent triage line miss." : "",
+        sourceKind: "call_record",
+        leadOwnerRaw: agentRaw,
+        connectedDateIso: null,
+        connectedStatusRaw: "",
+        connectedByRaw: "",
+        createdAt
+      });
+      if (isRepeat && rand() < 0.55) {
+        const repeatMs = Math.min(nowMs - 3e4, missedMs + (2 + Math.floor(rand() * 7)) * 6e4);
+        records.push({
+          uid: nextUid(),
+          importBatchId: batchId,
+          event: "Missed Call",
+          callType: "incoming",
+          status: "missed",
+          phoneRaw: `+91 ${contact.phone}`,
+          phoneNormalized: normalizePhone(contact.phone),
+          contactName: contact.name,
+          country: "India",
+          state: contact.state,
+          durationSeconds: 0,
+          timestampIso: new Date(repeatMs).toISOString(),
+          userDetail: agentRaw,
+          agentRaw,
+          agentCanonical,
+          isUnmappedAgent: useUnmapped,
+          department: dept,
+          logSource: "MyOperator IVR",
+          note: "Caller retried before callback.",
+          sourceKind: "call_record",
+          leadOwnerRaw: agentRaw,
+          connectedDateIso: null,
+          connectedStatusRaw: "",
+          connectedByRaw: "",
+          createdAt
+        });
+      }
+      const roll = rand();
+      const ageHours = (nowMs - missedMs) / 36e5;
+      if (ageHours < 22 && roll < 0.34) {
+        if (rand() < 0.45 && missedMs + 8 * 6e4 < nowMs) {
+          records.push({
+            uid: nextUid(),
+            importBatchId: batchId,
+            event: "Outgoing Call",
+            callType: "outgoing",
+            status: "no answer",
+            phoneRaw: `+91 ${contact.phone}`,
+            phoneNormalized: normalizePhone(contact.phone),
+            contactName: contact.name,
+            country: "India",
+            state: contact.state,
+            durationSeconds: 0,
+            timestampIso: new Date(missedMs + 8 * 6e4).toISOString(),
+            userDetail: agentRaw,
+            agentRaw,
+            agentCanonical,
+            isUnmappedAgent: useUnmapped,
+            department: dept,
+            logSource: "MyOperator Dialer",
+            note: "Callback attempted, pet parent did not pick up.",
+            sourceKind: "call_record",
+            leadOwnerRaw: agentRaw,
+            connectedDateIso: null,
+            connectedStatusRaw: "",
+            connectedByRaw: "",
+            createdAt
+          });
+        }
+        continue;
+      }
+      if (roll < 0.17) {
+        if (rand() < 0.65 && missedMs + 40 * 6e4 < nowMs) {
+          records.push({
+            uid: nextUid(),
+            importBatchId: batchId,
+            event: "Outgoing Call",
+            callType: "outgoing",
+            status: "unanswered",
+            phoneRaw: `+91 ${contact.phone}`,
+            phoneNormalized: normalizePhone(contact.phone),
+            contactName: contact.name,
+            country: "India",
+            state: contact.state,
+            durationSeconds: 0,
+            timestampIso: new Date(missedMs + (12 + Math.floor(rand() * 35)) * 6e4).toISOString(),
+            userDetail: agentRaw,
+            agentRaw,
+            agentCanonical,
+            isUnmappedAgent: useUnmapped,
+            department: dept,
+            logSource: "MyOperator Dialer",
+            note: "No answer on follow-up attempt.",
+            sourceKind: "call_record",
+            leadOwnerRaw: agentRaw,
+            connectedDateIso: null,
+            connectedStatusRaw: "",
+            connectedByRaw: "",
+            createdAt
+          });
+        }
+        continue;
+      }
+      let recMins;
+      const bRoll = rand();
+      if (bRoll < 0.34) recMins = 0.8 + rand() * 4;
+      else if (bRoll < 0.5) recMins = 5.2 + rand() * 4.6;
+      else if (bRoll < 0.62) recMins = 10.2 + rand() * 4.6;
+      else if (bRoll < 0.71) recMins = 15.2 + rand() * 4.6;
+      else if (bRoll < 0.78) recMins = 20.2 + rand() * 4.6;
+      else if (bRoll < 0.84) recMins = 25.2 + rand() * 4.6;
+      else if (bRoll < 0.93) recMins = 30.5 + rand() * 28;
+      else recMins = 65 + rand() * 140;
+      const connMs = missedMs + Math.round(recMins * 6e4);
+      if (connMs > nowMs - 1e4) continue;
+      if (recMins > 10 && rand() < 0.45) {
+        const failMs = missedMs + Math.round(recMins * 0.45 * 6e4);
+        records.push({
+          uid: nextUid(),
+          importBatchId: batchId,
+          event: "Outgoing Call",
+          callType: "outgoing",
+          status: "no answer",
+          phoneRaw: `+91 ${contact.phone}`,
+          phoneNormalized: normalizePhone(contact.phone),
+          contactName: contact.name,
+          country: "India",
+          state: contact.state,
+          durationSeconds: 0,
+          timestampIso: new Date(failMs).toISOString(),
+          userDetail: agentRaw,
+          agentRaw,
+          agentCanonical,
+          isUnmappedAgent: useUnmapped,
+          department: dept,
+          logSource: "MyOperator Dialer",
+          note: "First callback went unanswered.",
+          sourceKind: "call_record",
+          leadOwnerRaw: agentRaw,
+          connectedDateIso: null,
+          connectedStatusRaw: "",
+          connectedByRaw: "",
+          createdAt
+        });
+      }
+      const connAgent = !useUnmapped && rand() < 0.82 ? agentRaw : APPROVED_AGENTS[Math.floor(rand() * APPROVED_AGENTS.length)];
+      records.push({
+        uid: nextUid(),
+        importBatchId: batchId,
+        event: "Outgoing Call",
+        callType: "outgoing",
+        status: "connected",
+        phoneRaw: `+91 ${contact.phone}`,
+        phoneNormalized: normalizePhone(contact.phone),
+        contactName: contact.name,
+        country: "India",
+        state: contact.state,
+        durationSeconds: 55 + Math.floor(rand() * 240),
+        timestampIso: new Date(connMs).toISOString(),
+        userDetail: connAgent,
+        agentRaw: connAgent,
+        agentCanonical: connAgent,
+        isUnmappedAgent: false,
+        department: dept,
+        logSource: "MyOperator Dialer",
+        note: "Recovered missed call \u2014 appointment booked / triaged.",
+        sourceKind: "call_record",
+        leadOwnerRaw: agentRaw,
+        connectedDateIso: null,
+        connectedStatusRaw: "",
+        connectedByRaw: "",
+        createdAt
+      });
+    }
+  }
+  const batch = {
+    id: batchId,
+    fileName: "maxpetz_myoperator_28day_sample.csv",
+    fileType: "sample_seed",
+    format: "seed",
+    totalRows: records.length,
+    importedRows: records.length,
+    duplicateRows: 0,
+    invalidRows: 0,
+    failedRows: 0,
+    unmappedAgents: [...UNMAPPED_RAW_AGENTS],
+    columnMapping: {},
+    notes: "MaxPetZ 28-day sample calling dataset loaded automatically for instant exploration. Clear or import real MyOperator exports anytime.",
+    createdAt
+  };
+  return { batch, records };
+}
+
+// server.ts
+var PORT = Number(process.env.PORT ?? 3e3);
+var isProd = process.env.NODE_ENV === "production";
+var app = express();
+app.set("trust proxy", 1);
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+    frameguard: false
+  })
+);
+app.use((req, res, next) => {
+  const allowedOrigin = process.env.CORS_ORIGIN?.trim();
+  if (allowedOrigin && req.headers.origin === allowedOrigin) {
+    res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  }
+  if (req.method === "OPTIONS") {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+app.use(express.json({ limit: "2mb" }));
+var apiLimiter = rateLimit({
+  windowMs: 60 * 1e3,
+  max: 240,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests. Please wait a moment and try again." }
+});
+var writeLimiter = rateLimit({
+  windowMs: 60 * 1e3,
+  max: 45,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many update requests. Please slow down." }
+});
+app.use("/api", apiLimiter);
+var upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    const lower = file.originalname.toLowerCase();
+    if (lower.endsWith(".csv") || lower.endsWith(".xlsx") || lower.endsWith(".xls")) {
+      cb(null, true);
+    } else {
+      cb(new Error("Only CSV, XLSX, and XLS files are supported."));
+    }
+  }
+});
+function parseFilters(query) {
+  const str = (v) => typeof v === "string" && v.trim() ? v.trim() : void 0;
+  const pageRaw = Number(query.page);
+  const pageSizeRaw = Number(query.pageSize);
+  return {
+    startDate: str(query.startDate),
+    endDate: str(query.endDate),
+    startTime: str(query.startTime),
+    endTime: str(query.endTime),
+    agent: str(query.agent),
+    status: str(query.status),
+    classification: str(query.classification),
+    bucket: str(query.bucket),
+    department: str(query.department),
+    phone: str(query.phone),
+    sortBy: str(query.sortBy),
+    sortDir: query.sortDir === "asc" ? "asc" : "desc",
+    page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
+    pageSize: Number.isFinite(pageSizeRaw) && pageSizeRaw >= 10 && pageSizeRaw <= 200 ? Math.floor(pageSizeRaw) : 25
+  };
+}
+function escapeCsvCell(value) {
+  const raw = value === null || value === void 0 ? "" : String(value);
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+function sendTabularExport(res, rows, baseFileName, format, sheetName = "Report") {
+  if (format === "xlsx") {
+    const safeRows = rows.map((row) => {
+      const out = {};
+      for (const [k, v] of Object.entries(row)) {
+        if (typeof v === "string" && /^[=+\-@\t\r]/.test(v)) {
+          out[k] = `'${v}`;
+        } else {
+          out[k] = v ?? "";
+        }
+      }
+      return out;
+    });
+    const wb = XLSX2.utils.book_new();
+    const ws = XLSX2.utils.json_to_sheet(safeRows);
+    const keys = safeRows.length > 0 ? Object.keys(safeRows[0]) : [];
+    ws["!cols"] = keys.map((k) => {
+      const maxLen = Math.max(
+        k.length,
+        ...safeRows.slice(0, 100).map((r) => String(r[k] ?? "").length)
+      );
+      return { wch: Math.min(36, Math.max(12, maxLen + 3)) };
+    });
+    if (keys.length > 0 && safeRows.length > 0) {
+      const lastCol = XLSX2.utils.encode_col(keys.length - 1);
+      ws["!autofilter"] = { ref: `A1:${lastCol}${safeRows.length + 1}` };
+      ws["!freeze"] = { xSplit: 0, ySplit: 1 };
+    }
+    XLSX2.utils.book_append_sheet(wb, ws, sheetName.slice(0, 31));
+    const buf = XLSX2.write(wb, { type: "buffer", bookType: "xlsx" });
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    res.setHeader("Content-Disposition", `attachment; filename="${baseFileName}.xlsx"`);
+    res.send(buf);
+    return;
+  }
+  const headers = rows.length > 0 ? Object.keys(rows[0]) : [];
+  const lines = [
+    headers.map(escapeCsvCell).join(","),
+    ...rows.map((r) => headers.map((h) => escapeCsvCell(r[h])).join(","))
+  ];
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="${baseFileName}.csv"`);
+  res.send(`\uFEFF${lines.join("\r\n")}`);
+}
+app.get("/api/health", (_req, res) => {
+  res.json({ status: "ok", timezone: "Asia/Kolkata" });
+});
+app.get("/api/health/db", async (_req, res) => {
+  const health = await checkDatabaseHealth();
+  res.json(health);
+});
+app.get("/api/dashboard", async (req, res, next) => {
+  try {
+    const filters = parseFilters(req.query);
+    const snap = await getAllDataSnapshot();
+    const payload = buildDashboardPayload(
+      snap.callRecords,
+      snap.importBatches,
+      snap.leadOverrides,
+      snap.agentMappings,
+      snap.settings,
+      filters
+    );
+    res.json(payload);
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/missed-calls", async (req, res, next) => {
+  try {
+    const filters = parseFilters(req.query);
+    const snap = await getAllDataSnapshot();
+    const { cases: allCases } = buildAllMissedCallCases(
+      snap.callRecords,
+      snap.settings,
+      snap.leadOverrides,
+      Date.now(),
+      snap.agentMappings
+    );
+    let filtered = filterCases(allCases, filters);
+    const dir = filters.sortDir === "asc" ? 1 : -1;
+    filtered = [...filtered].sort((a, b) => {
+      switch (filters.sortBy) {
+        case "recoveryMinutes":
+          return ((a.recoveryMinutes ?? 999999) - (b.recoveryMinutes ?? 999999)) * dir;
+        case "callbackAttempts":
+          return (a.callbackAttempts - b.callbackAttempts) * dir;
+        case "repeatMissedCalls":
+          return (a.repeatMissedCalls - b.repeatMissedCalls) * dir;
+        case "leadOwner":
+          return a.leadOwner.localeCompare(b.leadOwner) * dir;
+        case "classification":
+          return a.classification.localeCompare(b.classification) * dir;
+        case "phoneDisplay":
+          return a.phoneNormalized.localeCompare(b.phoneNormalized) * dir;
+        case "elapsedMinutes":
+          return (a.elapsedMinutes - b.elapsedMinutes) * dir;
+        default:
+          return (Date.parse(a.missedCallIso) - Date.parse(b.missedCallIso)) * dir;
+      }
+    });
+    const total = filtered.length;
+    const page = filters.page ?? 1;
+    const pageSize = filters.pageSize ?? 25;
+    const offset = (page - 1) * pageSize;
+    res.json({
+      items: filtered.slice(offset, offset + pageSize),
+      total,
+      page,
+      pageSize,
+      totalPages: Math.max(1, Math.ceil(total / pageSize)),
+      summary: {
+        totalMissed: allCases.length,
+        filteredTotal: total,
+        recovered: filtered.filter((c) => c.classification === "Recovered").length,
+        lost: filtered.filter((c) => c.classification === "Lost").length,
+        pending: filtered.filter((c) => c.classification === "Pending").length,
+        repeatCases: filtered.filter((c) => c.repeatMissedCalls > 0).length
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/callbacks", async (req, res, next) => {
+  try {
+    const filters = parseFilters(req.query);
+    const category = typeof req.query.category === "string" ? req.query.category : "awaiting_callback";
+    const ageing = typeof req.query.ageing === "string" ? req.query.ageing : "ALL";
+    const snap = await getAllDataSnapshot();
+    const { cases: allCases } = buildAllMissedCallCases(
+      snap.callRecords,
+      snap.settings,
+      snap.leadOverrides,
+      Date.now(),
+      snap.agentMappings
+    );
+    let filtered = filterCases(allCases, filters);
+    if (category === "awaiting_callback") {
+      filtered = filtered.filter((c) => c.classification !== "Recovered" && c.callbackAttempts === 0);
+    } else if (category === "attempted_not_connected") {
+      filtered = filtered.filter((c) => c.classification !== "Recovered" && c.callbackAttempts > 0);
+    } else if (category === "sla_breached") {
+      filtered = filtered.filter((c) => c.slaBreached);
+    } else if (category === "recovered") {
+      filtered = filtered.filter((c) => c.classification === "Recovered");
+    } else if (category === "lost") {
+      filtered = filtered.filter((c) => c.classification === "Lost");
+    } else if (category === "repeat_customer") {
+      filtered = filtered.filter((c) => c.repeatMissedCalls > 0);
+    }
+    if (ageing && ageing !== "ALL") {
+      filtered = filtered.filter((c) => c.ageingCategory === ageing);
+    }
+    filtered.sort((a, b) => b.elapsedMinutes - a.elapsedMinutes);
+    const total = filtered.length;
+    const page = filters.page ?? 1;
+    const pageSize = filters.pageSize ?? 25;
+    const offset = (page - 1) * pageSize;
+    res.json({
+      items: filtered.slice(offset, offset + pageSize),
+      total,
+      page,
+      pageSize,
+      totalPages: Math.max(1, Math.ceil(total / pageSize))
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/leads/audit", async (_req, res, next) => {
+  try {
+    const snap = await getAllDataSnapshot();
+    res.json({ items: snap.leadAuditLog });
+  } catch (err) {
+    next(err);
+  }
+});
+var leadUpdateSchema = z.object({
+  followUpStatus: z.enum(FOLLOW_UP_STATUSES),
+  notes: z.string().max(2e3),
+  updatedBy: z.string().min(1).max(80).optional(),
+  phoneNormalized: z.string().max(24).optional()
+});
+app.patch("/api/leads/:caseKey", writeLimiter, async (req, res, next) => {
+  try {
+    const caseKey = decodeURIComponent(req.params.caseKey);
+    if (!caseKey || caseKey.length > 180) {
+      res.status(400).json({ error: "Invalid lead identifier." });
+      return;
+    }
+    const parsed = leadUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid follow-up update payload." });
+      return;
+    }
+    const snap = await getAllDataSnapshot();
+    const prev = snap.leadOverrides.find((o) => o.caseKey === caseKey);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const updatedBy = parsed.data.updatedBy?.trim() || "MIS Operator";
+    const override = {
+      caseKey,
+      followUpStatus: parsed.data.followUpStatus,
+      notes: parsed.data.notes.trim(),
+      updatedBy,
+      updatedAt: now
+    };
+    const audit = {
+      id: `AUD-${crypto2.randomBytes(6).toString("hex")}`,
+      caseKey,
+      phoneNormalized: parsed.data.phoneNormalized ?? caseKey.split("::")[0] ?? "",
+      action: prev ? "Updated Follow-Up" : "Created Follow-Up",
+      previousStatus: prev?.followUpStatus ?? null,
+      newStatus: override.followUpStatus,
+      previousNotes: prev?.notes ?? null,
+      newNotes: override.notes,
+      updatedBy,
+      createdAt: now
+    };
+    const saved = await saveLeadOverrideWithAudit(override, audit);
+    res.json(saved);
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/call-records", async (req, res, next) => {
+  try {
+    const filters = parseFilters(req.query);
+    const snap = await getAllDataSnapshot();
+    let filtered = filterRecords(snap.callRecords, filters);
+    const dir = filters.sortDir === "asc" ? 1 : -1;
+    filtered = [...filtered].sort((a, b) => {
+      switch (filters.sortBy) {
+        case "durationSeconds":
+          return (a.durationSeconds - b.durationSeconds) * dir;
+        case "agent":
+          return (a.agentCanonical ?? a.agentRaw).localeCompare(b.agentCanonical ?? b.agentRaw) * dir;
+        case "status":
+          return a.status.localeCompare(b.status) * dir;
+        case "department":
+          return a.department.localeCompare(b.department) * dir;
+        case "phone":
+          return a.phoneNormalized.localeCompare(b.phoneNormalized) * dir;
+        default:
+          return (Date.parse(a.timestampIso) - Date.parse(b.timestampIso)) * dir;
+      }
+    });
+    const total = filtered.length;
+    const page = filters.page ?? 1;
+    const pageSize = filters.pageSize ?? 25;
+    const offset = (page - 1) * pageSize;
+    res.json({
+      items: filtered.slice(offset, offset + pageSize).map((r) => {
+        const p = toIstParts(r.timestampIso);
+        return {
+          ...r,
+          billableSeconds: r.billableSeconds ?? r.durationSeconds,
+          pulseCount: r.pulseCount ?? (r.durationSeconds > 0 ? Math.ceil(r.durationSeconds / 60) : 0),
+          dateIst: p.displayDate,
+          timeIst: p.displayTime
+        };
+      }),
+      total,
+      page,
+      pageSize,
+      totalPages: Math.max(1, Math.ceil(total / pageSize))
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/imports", async (_req, res, next) => {
+  try {
+    const snap = await getAllDataSnapshot();
+    res.json({ items: snap.importBatches });
+  } catch (err) {
+    next(err);
+  }
+});
+app.post("/api/imports/reprocess", writeLimiter, async (_req, res, next) => {
+  try {
+    const snap = await getAllDataSnapshot();
+    const { cases } = buildAllMissedCallCases(
+      snap.callRecords,
+      snap.settings,
+      snap.leadOverrides,
+      Date.now(),
+      snap.agentMappings
+    );
+    res.json({ ok: true, reprocessedCases: cases.length, totalRecords: snap.callRecords.length });
+  } catch (err) {
+    next(err);
+  }
+});
+app.post("/api/imports/preview", writeLimiter, upload.single("file"), async (req, res, next) => {
+  try {
+    if (!req.file) {
+      res.status(400).json({ error: "Please select a CSV or Excel file to upload." });
+      return;
+    }
+    const sheet = parseUploadedBuffer(req.file.buffer, req.file.originalname);
+    const snap = await getAllDataSnapshot();
+    const existingUids = new Set(snap.callRecords.map((r) => r.uid));
+    const dryRun = buildRecordsFromParsedRows(
+      sheet.rows,
+      sheet.detectedType,
+      sheet.suggestedMapping,
+      "preview",
+      snap.agentMappings,
+      existingUids
+    );
+    res.json({
+      fileName: req.file.originalname,
+      format: sheet.format,
+      detectedType: sheet.detectedType,
+      headers: sheet.headers,
+      totalRows: sheet.rows.length,
+      previewRows: sheet.rows.slice(0, 12),
+      suggestedMapping: sheet.suggestedMapping,
+      validationPreview: {
+        validRows: dryRun.records.length,
+        duplicateRows: dryRun.duplicateInFileOrDb,
+        invalidRows: dryRun.invalidRows,
+        failedRows: dryRun.failedRows,
+        unmappedAgents: dryRun.unmappedAgents,
+        validationErrors: dryRun.validationErrors
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+app.post("/api/imports/confirm", writeLimiter, upload.single("file"), async (req, res, next) => {
+  try {
+    if (!req.file) {
+      res.status(400).json({ error: "Uploaded file is required to confirm import." });
+      return;
+    }
+    const fileTypeRaw = typeof req.body.fileType === "string" ? req.body.fileType : "";
+    const mappingRaw = typeof req.body.mapping === "string" ? req.body.mapping : "{}";
+    let mapping = {};
+    try {
+      const parsed = JSON.parse(mappingRaw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === "string") mapping[k] = v;
+        }
+      }
+    } catch {
+      res.status(400).json({ error: "Invalid column mapping format." });
+      return;
+    }
+    const sheet = parseUploadedBuffer(req.file.buffer, req.file.originalname);
+    const fileType = fileTypeRaw === "missed_call_details" || fileTypeRaw === "call_records" ? fileTypeRaw : sheet.detectedType;
+    const snap = await getAllDataSnapshot();
+    const existingUids = new Set(snap.callRecords.map((r) => r.uid));
+    const batchId = `IMP-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`;
+    const built = buildRecordsFromParsedRows(
+      sheet.rows,
+      fileType,
+      mapping,
+      batchId,
+      snap.agentMappings,
+      existingUids
+    );
+    const batch = {
+      id: batchId,
+      fileName: req.file.originalname.slice(0, 200),
+      fileType,
+      format: sheet.format,
+      totalRows: sheet.rows.length,
+      importedRows: 0,
+      duplicateRows: built.duplicateInFileOrDb,
+      invalidRows: built.invalidRows,
+      failedRows: built.failedRows,
+      unmappedAgents: built.unmappedAgents,
+      columnMapping: mapping,
+      notes: "",
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    const result = await insertCallRecordsIdempotent(batch, built.records);
+    res.status(201).json({
+      batch: {
+        ...batch,
+        importedRows: result.imported,
+        duplicateRows: built.duplicateInFileOrDb + result.duplicates
+      },
+      summary: {
+        totalRows: sheet.rows.length,
+        importedRows: result.imported,
+        duplicateRows: built.duplicateInFileOrDb + result.duplicates,
+        invalidRows: built.invalidRows,
+        failedRows: built.failedRows,
+        unmappedAgents: built.unmappedAgents,
+        validationErrors: built.validationErrors
+      }
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+var agentMappingSchema = z.object({
+  rawName: z.string().min(1).max(120),
+  canonicalAgent: z.enum(APPROVED_AGENTS)
+});
+app.post("/api/mappings", writeLimiter, async (req, res, next) => {
+  try {
+    const parsed = agentMappingSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Select one of the 21 approved agents to map." });
+      return;
+    }
+    await saveAgentMapping(parsed.data.rawName, parsed.data.canonicalAgent);
+    res.json({ ok: true, rawName: parsed.data.rawName, canonicalAgent: parsed.data.canonicalAgent });
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/settings", async (_req, res, next) => {
+  try {
+    const snap = await getAllDataSnapshot();
+    res.json(snap.settings);
+  } catch (err) {
+    next(err);
+  }
+});
+var settingsSchema = z.object({
+  slaThresholdMinutes: z.number().int().min(1).max(1440),
+  observationWindowHours: z.number().int().min(1).max(720),
+  minSampleForRanking: z.number().int().min(1).max(500),
+  defaultDateRange: z.string().min(1).max(32).optional(),
+  retentionDays: z.number().int().min(30).max(3650).optional(),
+  departments: z.array(z.string().min(1).max(40)).min(1).max(30),
+  scoreWeights: z.object({
+    recoveryRate: z.number().min(0).max(100),
+    slaCompliance: z.number().min(0).max(100),
+    fastRecovery: z.number().min(0).max(100),
+    lowLostRate: z.number().min(0).max(100)
+  }).optional()
+});
+app.put("/api/settings", writeLimiter, async (req, res, next) => {
+  try {
+    const parsed = settingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid settings values provided." });
+      return;
+    }
+    const updated = await updateSettings(parsed.data);
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+app.post("/api/sample-data", writeLimiter, async (_req, res, next) => {
+  try {
+    const { batch, records } = generateSampleDataset();
+    const result = await insertCallRecordsIdempotent(batch, records);
+    res.status(201).json({
+      imported: result.imported,
+      duplicates: result.duplicates,
+      totalRows: records.length
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+app.delete("/api/data", writeLimiter, async (_req, res, next) => {
+  try {
+    await clearAllData();
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/export/:report", async (req, res, next) => {
+  try {
+    const report = req.params.report;
+    const format = req.query.format === "xlsx" ? "xlsx" : "csv";
+    const filters = parseFilters(req.query);
+    const snap = await getAllDataSnapshot();
+    const dashboard = buildDashboardPayload(
+      snap.callRecords,
+      snap.importBatches,
+      snap.leadOverrides,
+      snap.agentMappings,
+      snap.settings,
+      filters
+    );
+    const { cases: allCases } = buildAllMissedCallCases(
+      snap.callRecords,
+      snap.settings,
+      snap.leadOverrides,
+      Date.now(),
+      snap.agentMappings
+    );
+    const cases = filterCases(allCases, filters);
+    switch (report) {
+      case "overall-summary": {
+        const er = dashboard.dataQuality.eventReconciliation;
+        const rr = dashboard.dataQuality.recoveryReconciliation;
+        const rows = [
+          { Section: "Reporting", Metric: "Reporting Period", Value: dashboard.activePeriodLabel },
+          { Section: "Event Activity", Metric: "Total Call Events", Value: er.totalCallEvents },
+          { Section: "Event Activity", Metric: "Sum of Agent Call Events", Value: er.sumAgentCallEvents },
+          { Section: "Event Activity", Metric: "Total Incoming Missed Events", Value: er.totalMissedEvents },
+          { Section: "Event Activity", Metric: "Sum of Agent Missed Events", Value: er.sumAgentMissedEvents },
+          { Section: "Event Activity", Metric: "Incoming Received Events", Value: er.incomingReceivedEvents },
+          { Section: "Event Activity", Metric: "Outgoing Connected Events", Value: er.outgoingConnectedEvents },
+          { Section: "Event Activity", Metric: "Outgoing Unsuccessful Events", Value: er.outgoingUnsuccessfulEvents },
+          { Section: "Event Reconciliation", Metric: "Event Reconciliation Passed", Value: er.passed ? "YES" : "NO" },
+          { Section: "Recovery Cases", Metric: "Unique Missed Cases", Value: rr.uniqueMissedCases },
+          { Section: "Recovery Cases", Metric: "Unique Recovered Cases", Value: rr.uniqueRecoveredCases },
+          { Section: "Recovery Cases", Metric: "Unique Lost Cases", Value: rr.uniqueLostCases },
+          { Section: "Recovery Cases", Metric: "Pending Verification Cases", Value: rr.pendingVerificationCases },
+          { Section: "Recovery Cases", Metric: "Recovery Rate (%)", Value: dashboard.kpis.recoveryRate.value },
+          { Section: "Recovery Cases", Metric: "Lost Lead Rate (%)", Value: dashboard.kpis.lostLeadRate.value },
+          { Section: "Recovery Cases", Metric: "Average Recovery Time (min)", Value: dashboard.kpis.avgRecoveryTime.value },
+          { Section: "Recovery Cases", Metric: "Median Recovery Time (min)", Value: dashboard.kpis.medianRecoveryTime.value },
+          { Section: "Recovery Cases", Metric: "SLA Threshold (min)", Value: dashboard.settings.slaThresholdMinutes },
+          { Section: "Recovery Cases", Metric: "SLA Achievement (%)", Value: dashboard.kpis.slaAchievement.rate ?? 0 },
+          { Section: "Recovery Reconciliation", Metric: "Recovery Reconciliation Passed", Value: rr.passed ? "YES" : "NO" }
+        ];
+        sendTabularExport(res, rows, "pulseline_overall_summary", format, "Overall Summary");
+        return;
+      }
+      case "agent-performance": {
+        const rows = [
+          ...dashboard.agentPerformance,
+          dashboard.teamTotal
+        ].map((r) => ({
+          "Agent Name": r.agentName,
+          Extension: r.extension || "",
+          Roster: r.agentName === "TEAM TOTAL" ? "ALL ATTRIBUTED" : r.isApprovedRoster ? "Approved 21" : "Non-Roster",
+          "Total Call Events": r.totalCalls,
+          "Incoming Missed Events": r.incomingMissedEvents,
+          "Incoming Received Events": r.incomingReceivedEvents,
+          "Outgoing Connected Events": r.outgoingConnectedEvents,
+          "Outgoing Unsuccessful Events": r.outgoingUnsuccessfulEvents,
+          "Unique Missed Cases Assigned": r.totalMissedCalls,
+          "Unique Missed Cases Recovered (Connecting Agent)": r.uniqueCasesRecovered,
+          "Assigned Cases Recovered (Self or Peer)": r.assignedCasesRecovered,
+          "Recovery Rate (%)": r.recoveryRate,
+          "Lost Leads": r.lostLeads,
+          "Pending Verification": r.pendingRecovery,
+          "SLA Breached": r.slaBreachedCount,
+          "Connected Within 5 Min (0-5m)": r.ex5,
+          "Connected Within 10 Min (>5-10m)": r.ex10,
+          "Connected Within 15 Min (>10-15m)": r.ex15,
+          "Connected Within 20 Min (>15-20m)": r.ex20,
+          "Connected Within 25 Min (>20-25m)": r.ex25,
+          "Connected Within 30 Min (>25-30m)": r.ex30,
+          "Connected Within 60 Min (>30-60m)": r.ex60,
+          "Connected After 60 Min": r.exAfter60
+        }));
+        sendTabularExport(res, rows, "pulseline_agent_performance", format, "Agent Performance");
+        return;
+      }
+      case "missed-calls":
+      case "lost-leads":
+      case "callback-management": {
+        const subset = report === "lost-leads" ? cases.filter((c) => c.classification === "Lost") : cases;
+        const rows = subset.map((c) => ({
+          "Missed Call Date": c.missedCallDate,
+          "Missed Call Time": c.missedCallTime,
+          "Phone Number": c.phoneDisplay,
+          "Lead Owner": c.leadOwner,
+          "Missed By": c.missedBy,
+          "First Callback Date": c.firstCallbackDate ?? "",
+          "First Callback Time": c.firstCallbackTime ?? "",
+          "Last Callback Date": c.lastCallbackDate ?? "",
+          "Connected Status": c.connectedStatus,
+          "Connected By": c.connectedBy ?? "",
+          "Recovery Time (min)": c.recoveryMinutes ?? "",
+          "Recovery Bucket": c.exclusiveBucket,
+          "SLA Status": c.slaStatus,
+          "Ageing Category": c.ageingCategory,
+          "Callback Attempts": c.callbackAttempts,
+          "Repeat Missed Calls": c.repeatMissedCalls,
+          "Lead Classification": c.classification,
+          "Follow-Up Status": c.followUpStatus,
+          Notes: c.notes
+        }));
+        sendTabularExport(res, rows, `pulseline_${report}`, format, report.replace(/-/g, " "));
+        return;
+      }
+      case "recovery-analysis": {
+        const rows = dashboard.exclusiveBuckets.map((b) => ({
+          "Exclusive Bucket": b.bucket,
+          Count: b.count,
+          "Share (%)": b.percentage
+        }));
+        sendTabularExport(res, rows, "pulseline_recovery_analysis", format, "Recovery Time");
+        return;
+      }
+      case "sla-performance": {
+        const rows = dashboard.sla.breaches.map((b) => ({
+          "Phone Number": b.phoneDisplay,
+          "Missed Date": b.missedCallDate,
+          "Missed Time": b.missedCallTime,
+          "Lead Owner": b.leadOwner,
+          "Elapsed / Recovery (min)": b.recoveryMinutes ?? b.elapsedMinutes,
+          "SLA Status": b.slaStatus,
+          "Last Callback": b.lastCallbackDate ? `${b.lastCallbackDate} ${b.lastCallbackTime}` : "",
+          Classification: b.classification
+        }));
+        sendTabularExport(res, rows, "pulseline_sla_performance", format, "SLA Report");
+        return;
+      }
+      case "repeat-callers": {
+        const rows = dashboard.repeatCallers.map((r) => ({
+          "Phone Number": r.phoneDisplay,
+          "Total Missed Events": r.totalMissedCalls,
+          Category: r.category,
+          "First Missed": r.firstMissedLabel,
+          "Latest Missed": r.lastMissedLabel,
+          "Callback Attempts": r.totalCallbackAttempts,
+          "Successful Connections": r.successfulConnections,
+          "Assigned Agent": r.assignedAgent,
+          "Current Status": r.currentStatus
+        }));
+        sendTabularExport(res, rows, "pulseline_repeat_callers", format, "Repeat Callers");
+        return;
+      }
+      case "data-quality": {
+        const q = dashboard.dataQuality;
+        const er = q.eventReconciliation;
+        const rr = q.recoveryReconciliation;
+        const rows = [
+          { Category: "Event Reconciliation", Check: "Total Call Events (Period)", Value: er.totalCallEvents },
+          { Category: "Event Reconciliation", Check: "Sum of Agent Call Events", Value: er.sumAgentCallEvents },
+          { Category: "Event Reconciliation", Check: "Total Missed Events (Period)", Value: er.totalMissedEvents },
+          { Category: "Event Reconciliation", Check: "Sum of Agent Missed Events", Value: er.sumAgentMissedEvents },
+          { Category: "Event Reconciliation", Check: "Incoming Received Events", Value: er.incomingReceivedEvents },
+          { Category: "Event Reconciliation", Check: "Outgoing Connected Events", Value: er.outgoingConnectedEvents },
+          { Category: "Event Reconciliation", Check: "Outgoing Unsuccessful Events", Value: er.outgoingUnsuccessfulEvents },
+          { Category: "Event Reconciliation", Check: "Event Reconciliation Passed", Value: er.passed ? "YES" : "NO" },
+          { Category: "Recovery Reconciliation", Check: "Unique Missed Cases (Period)", Value: rr.uniqueMissedCases },
+          { Category: "Recovery Reconciliation", Check: "Unique Recovered Cases", Value: rr.uniqueRecoveredCases },
+          { Category: "Recovery Reconciliation", Check: "Unique Lost Cases", Value: rr.uniqueLostCases },
+          { Category: "Recovery Reconciliation", Check: "Pending Verification Cases", Value: rr.pendingVerificationCases },
+          { Category: "Recovery Reconciliation", Check: "Sum of Assigned Cases Across Agents", Value: rr.sumAgentAssignedCases },
+          { Category: "Recovery Reconciliation", Check: "Sum of Credited Recoveries Across Agents", Value: rr.sumAgentCreditedRecoveries },
+          { Category: "Recovery Reconciliation", Check: "Recovery Reconciliation Passed", Value: rr.passed ? "YES" : "NO" },
+          { Category: "Data Integrity", Check: "Total Raw Call Records (All Time)", Value: q.totalCallRecords },
+          { Category: "Data Integrity", Check: "Unmatched Callbacks", Value: q.unmatchedCallbacks },
+          { Category: "Data Integrity", Check: "Duplicate Records Prevented", Value: q.duplicatePreventedTotal },
+          { Category: "Data Integrity", Check: "Non-Roster Agent Names (Attributed)", Value: q.unmappedAgents.length },
+          { Category: "Data Integrity", Check: "Invalid Phone Numbers", Value: q.invalidPhoneCount },
+          { Category: "Data Integrity", Check: "Missing Timestamps", Value: q.missingTimestampCount },
+          { Category: "Data Integrity", Check: "Exclusive Bucket Sum Passed", Value: q.exclusiveSumPassed ? "YES" : "NO" }
+        ];
+        sendTabularExport(res, rows, "pulseline_data_quality", format, "Data Quality");
+        return;
+      }
+      case "daily-historical": {
+        const rows = dashboard.historical.daily.map((d) => ({
+          Date: d.label,
+          "Total Calls": d.totalCalls,
+          "Total Missed Calls": d.totalMissedCalls,
+          "Successfully Connected": d.successfullyConnected,
+          "Lost Leads": d.lostLeads,
+          "Pending Verification": d.pendingVerification,
+          "Recovery Rate (%)": d.recoveryRate,
+          "Avg Recovery Time (min)": d.avgRecoveryMinutes ?? "",
+          "SLA Compliance (%)": d.slaCompliancePct
+        }));
+        sendTabularExport(res, rows, "pulseline_daily_historical", format, "Daily Report");
+        return;
+      }
+      case "call-records": {
+        const records = filterRecords(snap.callRecords, filters).slice(0, 2e4);
+        const rows = records.map((r) => {
+          const p = toIstParts(r.timestampIso);
+          return {
+            UID: r.uid,
+            Event: r.event,
+            Type: r.callType,
+            Status: r.status,
+            From: r.phoneRaw,
+            Name: r.contactName,
+            Country: r.country,
+            State: r.state,
+            "Duration (sec)": r.durationSeconds,
+            "Billable (sec)": r.billableSeconds ?? r.durationSeconds,
+            Pulse: r.pulseCount ?? (r.durationSeconds > 0 ? Math.ceil(r.durationSeconds / 60) : 0),
+            Date: p.displayDate,
+            Time: p.displayTime,
+            "User Detail": r.userDetail,
+            Agent: r.agentCanonical ?? r.agentRaw,
+            Department: r.department,
+            "Log Source": r.logSource,
+            Note: r.note
+          };
+        });
+        sendTabularExport(res, rows, "pulseline_call_records", format, "Call Records");
+        return;
+      }
+      case "template": {
+        const type = req.query.type === "missed_call_details" ? "missed_call_details" : "call_records";
+        if (type === "missed_call_details") {
+          sendTabularExport(
+            res,
+            [
+              {
+                "Missed Call Date": "31/12/2026 10:15:00",
+                "Phone Number": "9876543210",
+                "Lead Owner": "Alisha",
+                "Missed By": "Alisha",
+                "Connected Date": "31/12/2026 10:19:00",
+                "Connected Status": "Connected",
+                "Connected By": "Alisha"
+              }
+            ],
+            "myoperator_missed_call_details_template",
+            "csv"
+          );
+          return;
+        }
+        sendTabularExport(
+          res,
+          [
+            {
+              UID: "MO-SAMPLE-001",
+              Event: "Missed Call",
+              Type: "incoming",
+              Status: "missed",
+              From: "+91 9876543210",
+              Name: "Rohan Sharma",
+              Country: "India",
+              State: "Delhi",
+              "Duration (in seconds)": 0,
+              Timestamp: "31/12/2026 10:15:00",
+              "User detail": "Alisha",
+              Department: "OPD",
+              "Log source": "MyOperator IVR",
+              "Any note": ""
+            }
+          ],
+          "myoperator_call_records_template",
+          "csv"
+        );
+        return;
+      }
+      default:
+        res.status(404).json({ error: "Unknown export report requested." });
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+app.use((err, _req, res, _next) => {
+  console.error("API Error:", err);
+  if (err instanceof multer.MulterError) {
+    res.status(400).json({ error: `File upload error: ${err.message}` });
+    return;
+  }
+  const message = err instanceof Error && err.message && err.message.length < 200 ? err.message : "An unexpected server error occurred.";
+  res.status(500).json({ error: message });
+});
+async function bootstrap() {
+  try {
+    const snap = await getAllDataSnapshot();
+    if (snap.callRecords.length === 0 && snap.importBatches.length === 0) {
+      const { batch, records } = generateSampleDataset();
+      await insertCallRecordsIdempotent(batch, records);
+    }
+  } catch (err) {
+    console.error("Initial data check skipped:", err);
+  }
+  if (isProd) {
+    const distDir = path2.resolve(process.cwd(), "dist");
+    if (fs2.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get("*", (_req, res) => {
+        res.sendFile(path2.join(distDir, "index.html"));
+      });
+    }
+  } else {
+    const { createServer: createViteServer } = await import("vite");
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa"
+    });
+    app.use(vite.middlewares);
+  }
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`PulseLine MIS server listening on http://localhost:${PORT}`);
+  });
+}
+bootstrap();
