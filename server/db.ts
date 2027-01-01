@@ -77,21 +77,40 @@ export async function checkDatabaseHealth(): Promise<{ mode: 'postgres' | 'local
 
 async function ensurePostgresSchema(): Promise<void> {
   if (pgInitialized) return;
-  const pool = getPool();
-  const migrationPath = path.resolve(process.cwd(), 'server/migrations/001_initial_schema.sql');
-  const sql = fs.readFileSync(migrationPath, 'utf-8');
-  await pool.query(sql);
+  const migrationUrl = (process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '').trim();
+  const useSeparatePool =
+    Boolean(process.env.DATABASE_URL_UNPOOLED && process.env.DATABASE_URL_UNPOOLED.trim()) &&
+    migrationUrl !== (process.env.DATABASE_URL || '').trim();
 
-  for (let i = 0; i < APPROVED_AGENTS.length; i++) {
-    const name = APPROVED_AGENTS[i];
-    await pool.query(
-      `INSERT INTO agents (agent_name, department, is_active, sort_order)
-       VALUES ($1, $2, TRUE, $3)
-       ON CONFLICT (agent_name) DO NOTHING`,
-      [name, inferDefaultDepartment(name), i + 1]
-    );
+  const pool = useSeparatePool
+    ? new Pool({
+        connectionString: migrationUrl,
+        max: 2,
+        idleTimeoutMillis: 10000,
+        connectionTimeoutMillis: 10000,
+      })
+    : getPool();
+
+  try {
+    const migrationPath = path.resolve(process.cwd(), 'server/migrations/001_initial_schema.sql');
+    const sql = fs.readFileSync(migrationPath, 'utf-8');
+    await pool.query(sql);
+
+    for (let i = 0; i < APPROVED_AGENTS.length; i++) {
+      const name = APPROVED_AGENTS[i];
+      await pool.query(
+        `INSERT INTO agents (agent_name, department, is_active, sort_order)
+         VALUES ($1, $2, TRUE, $3)
+         ON CONFLICT (agent_name) DO NOTHING`,
+        [name, inferDefaultDepartment(name), i + 1]
+      );
+    }
+    pgInitialized = true;
+  } finally {
+    if (useSeparatePool) {
+      await pool.end();
+    }
   }
-  pgInitialized = true;
 }
 
 export function inferDefaultDepartment(agentName: string): string {

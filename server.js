@@ -1,5 +1,5 @@
 // server.ts
-import "dotenv/config";
+import dotenv from "dotenv";
 import crypto2 from "node:crypto";
 import fs2 from "node:fs";
 import path2 from "node:path";
@@ -128,20 +128,33 @@ async function checkDatabaseHealth() {
 }
 async function ensurePostgresSchema() {
   if (pgInitialized) return;
-  const pool = getPool();
-  const migrationPath = path.resolve(process.cwd(), "server/migrations/001_initial_schema.sql");
-  const sql = fs.readFileSync(migrationPath, "utf-8");
-  await pool.query(sql);
-  for (let i = 0; i < APPROVED_AGENTS.length; i++) {
-    const name = APPROVED_AGENTS[i];
-    await pool.query(
-      `INSERT INTO agents (agent_name, department, is_active, sort_order)
-       VALUES ($1, $2, TRUE, $3)
-       ON CONFLICT (agent_name) DO NOTHING`,
-      [name, inferDefaultDepartment(name), i + 1]
-    );
+  const migrationUrl = (process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || "").trim();
+  const useSeparatePool = Boolean(process.env.DATABASE_URL_UNPOOLED && process.env.DATABASE_URL_UNPOOLED.trim()) && migrationUrl !== (process.env.DATABASE_URL || "").trim();
+  const pool = useSeparatePool ? new Pool({
+    connectionString: migrationUrl,
+    max: 2,
+    idleTimeoutMillis: 1e4,
+    connectionTimeoutMillis: 1e4
+  }) : getPool();
+  try {
+    const migrationPath = path.resolve(process.cwd(), "server/migrations/001_initial_schema.sql");
+    const sql = fs.readFileSync(migrationPath, "utf-8");
+    await pool.query(sql);
+    for (let i = 0; i < APPROVED_AGENTS.length; i++) {
+      const name = APPROVED_AGENTS[i];
+      await pool.query(
+        `INSERT INTO agents (agent_name, department, is_active, sort_order)
+         VALUES ($1, $2, TRUE, $3)
+         ON CONFLICT (agent_name) DO NOTHING`,
+        [name, inferDefaultDepartment(name), i + 1]
+      );
+    }
+    pgInitialized = true;
+  } finally {
+    if (useSeparatePool) {
+      await pool.end();
+    }
   }
-  pgInitialized = true;
 }
 function inferDefaultDepartment(agentName) {
   const lower = agentName.toLowerCase();
@@ -1468,15 +1481,89 @@ function buildDashboardPayload(allRecords, batches, overrides, mappings, setting
     const percentage = filteredCases.length > 0 ? Number((count / filteredCases.length * 100).toFixed(1)) : 0;
     return { bucket, count, percentage };
   });
-  const cumulativeRecovery = [5, 10, 15, 20, 25, 30, 60].map((minutes) => {
-    const count = filteredCases.filter(
-      (c) => c.classification === "Recovered" && c.recoveryMinutes !== null && c.recoveryMinutes <= minutes
-    ).length;
-    const percentage = filteredCases.length > 0 ? Number((count / filteredCases.length * 100).toFixed(1)) : 0;
-    return { label: `Within ${minutes} min`, minutes, count, percentage };
-  });
-  const above60Count = filteredCases.filter((c) => c.exclusiveBucket === "Above 60 min").length;
+  const cumulativeRecovery = [
+    ...[5, 10, 15, 20, 25, 30, 60].map((minutes) => {
+      const matched = filteredCases.filter(
+        (c) => c.classification === "Recovered" && c.recoveryMinutes !== null && c.recoveryMinutes <= minutes
+      );
+      const count = matched.length;
+      const associatedMissedEvents = matched.reduce((s, c) => s + 1 + c.repeatMissedCalls, 0);
+      const percentage = filteredCases.length > 0 ? Number((count / filteredCases.length * 100).toFixed(1)) : 0;
+      return { label: `Within ${minutes} min`, minutes, count, percentage, associatedMissedEvents };
+    }),
+    (() => {
+      const matched = filteredCases.filter((c) => c.exclusiveBucket === "Above 60 min");
+      const count = matched.length;
+      const associatedMissedEvents = matched.reduce((s, c) => s + 1 + c.repeatMissedCalls, 0);
+      const percentage = filteredCases.length > 0 ? Number((count / filteredCases.length * 100).toFixed(1)) : 0;
+      return { label: "Above 60 min", minutes: null, count, percentage, associatedMissedEvents };
+    })()
+  ];
+  const above60Cases = filteredCases.filter((c) => c.exclusiveBucket === "Above 60 min");
+  const above60Count = above60Cases.length;
+  const above60AssociatedMissedEvents = above60Cases.reduce((s, c) => s + 1 + c.repeatMissedCalls, 0);
+  const neverConnectedCases = filteredCases.filter((c) => c.classification !== "Recovered");
   const neverConnectedCount = curr.lostLeads + curr.pendingRecovery;
+  const neverConnectedAssociatedMissedEvents = neverConnectedCases.reduce(
+    (s, c) => s + 1 + c.repeatMissedCalls,
+    0
+  );
+  const uniqueCustomerRows = buildUniqueCustomerRows(filteredCases);
+  const uniqueMissedCustomers = uniqueCustomerRows.length;
+  const successfullyConnectedUniqueCustomers = uniqueCustomerRows.filter(
+    (u) => u.status === "Recovered"
+  ).length;
+  const pendingVerificationCustomers = uniqueCustomerRows.filter(
+    (u) => u.status === "Pending"
+  ).length;
+  const lostUniqueCustomers = uniqueCustomerRows.filter((u) => u.status === "Lost").length;
+  const uniqueCustomersFormulaPassed = lostUniqueCustomers === uniqueMissedCustomers - successfullyConnectedUniqueCustomers - pendingVerificationCustomers;
+  const totalIncomingMissedEventsCount = filteredRecords.reduce((sum, r) => {
+    const legs = expandRecordToLegs(r, mappings);
+    return sum + legs.filter((l) => l.direction === "incoming" && l.outcome === "missed").length;
+  }, 0);
+  const totalOutgoingFailedAttemptsCount = filteredRecords.reduce((sum, r) => {
+    const legs = expandRecordToLegs(r, mappings);
+    return sum + legs.filter((l) => l.direction === "outgoing" && l.outcome === "unsuccessful").length;
+  }, 0);
+  const totalCallbackAttemptsCount = filteredCases.reduce((s, c) => s + c.callbackAttempts, 0);
+  const totalMissedEventsBeforeRecoveryCount = filteredCases.filter((c) => c.classification === "Recovered").reduce((s, c) => s + 1 + c.repeatMissedCalls, 0);
+  const uniquePhoneSetAll = /* @__PURE__ */ new Set();
+  const uniquePhoneSetConnected = /* @__PURE__ */ new Set();
+  let unassignedSupportMissedEvents = 0;
+  for (const r of filteredRecords) {
+    if (r.phoneNormalized) {
+      uniquePhoneSetAll.add(r.phoneNormalized);
+      if (isConnectedEvent(r)) {
+        uniquePhoneSetConnected.add(r.phoneNormalized);
+      }
+    }
+    const isSupportDept = (r.department || "").toLowerCase().includes("support");
+    if (isSupportDept) {
+      for (const leg of expandRecordToLegs(r, mappings)) {
+        if (leg.direction === "incoming" && leg.outcome === "missed" && leg.displayName === "Unassigned") {
+          unassignedSupportMissedEvents++;
+        }
+      }
+    }
+  }
+  const coreMetrics = {
+    totalIncomingMissedEvents: totalIncomingMissedEventsCount,
+    totalOutgoingFailedAttempts: totalOutgoingFailedAttemptsCount,
+    uniqueMissedCustomers,
+    successfullyConnectedUniqueCustomers,
+    lostUniqueCustomers,
+    pendingVerificationCustomers,
+    totalCallbackAttempts: totalCallbackAttemptsCount,
+    totalMissedEventsBeforeRecovery: totalMissedEventsBeforeRecoveryCount,
+    uniqueCustomerRecoveryRate: uniqueMissedCustomers > 0 ? Number((successfullyConnectedUniqueCustomers / uniqueMissedCustomers * 100).toFixed(1)) : 0,
+    uniqueCustomerLostRate: uniqueMissedCustomers > 0 ? Number((lostUniqueCustomers / uniqueMissedCustomers * 100).toFixed(1)) : 0,
+    uniqueCustomersFormulaPassed,
+    uniqueMissedCases: filteredCases.length,
+    totalUniqueCalls: uniquePhoneSetAll.size,
+    uniqueConnectedCalls: uniquePhoneSetConnected.size,
+    unassignedSupportMissedEvents
+  };
   const legsByAgent = /* @__PURE__ */ new Map();
   const extensionByAgent = /* @__PURE__ */ new Map();
   const rosterFlagByAgent = /* @__PURE__ */ new Map();
@@ -1581,16 +1668,25 @@ function buildDashboardPayload(allRecords, batches, overrides, mappings, setting
     settings
   );
   const hourlyMap = Array.from({ length: 24 }, (_, hour) => ({
+    hourIndex: hour,
     hour: `${String(hour).padStart(2, "0")}:00`,
+    rangeLabel: formatHourRangeLabel(hour),
     missed: 0,
     recovered: 0,
     totalCalls: 0
   }));
-  for (const r of filteredRecords) hourlyMap[toIstParts(r.timestampIso).hour].totalCalls++;
+  for (const leg of allFilteredLegs) {
+    const h = toIstParts(leg.record.timestampIso).hour;
+    hourlyMap[h].totalCalls++;
+    if (leg.direction === "incoming" && leg.outcome === "missed") {
+      hourlyMap[h].missed++;
+    }
+  }
   for (const c of filteredCases) {
-    const h = toIstParts(c.missedCallIso).hour;
-    hourlyMap[h].missed++;
-    if (c.classification === "Recovered") hourlyMap[h].recovered++;
+    if (c.classification === "Recovered") {
+      const h = toIstParts(c.missedCallIso).hour;
+      hourlyMap[h].recovered++;
+    }
   }
   const dailyMap = /* @__PURE__ */ new Map();
   for (const c of filteredCases) {
@@ -1807,11 +1903,14 @@ function buildDashboardPayload(allRecords, batches, overrides, mappings, setting
     secondaryRecovery: {
       above60Count,
       above60Pct: curr.totalMissedCalls > 0 ? Number((above60Count / curr.totalMissedCalls * 100).toFixed(1)) : 0,
+      above60AssociatedMissedEvents,
       neverConnectedCount,
       neverConnectedPct: curr.totalMissedCalls > 0 ? Number((neverConnectedCount / curr.totalMissedCalls * 100).toFixed(1)) : 0,
+      neverConnectedAssociatedMissedEvents,
       averageMinutes: Number(curr.avgRecoveryTime.toFixed(1)),
       medianMinutes: Number(curr.medianRecoveryTime.toFixed(1))
     },
+    coreMetrics,
     agentPerformance,
     teamTotal,
     unassignedSummary,
@@ -1830,7 +1929,11 @@ function buildDashboardPayload(allRecords, batches, overrides, mappings, setting
           pending: prev.pendingRecovery
         }
       ],
-      recoveryDistribution: exclusiveBuckets.filter((b) => b.bucket !== "Lost" && b.bucket !== "Pending").map((b) => ({ bucket: b.bucket.replace("Above ", ""), count: b.count })),
+      recoveryDistribution: exclusiveBuckets.filter((b) => b.bucket !== "Lost" && b.bucket !== "Pending").map((b) => ({
+        bucket: b.bucket.replace("Above ", ""),
+        count: b.count,
+        associatedMissedEvents: filteredCases.filter((c) => c.exclusiveBucket === b.bucket).reduce((s, c) => s + 1 + c.repeatMissedCalls, 0)
+      })),
       agentMissedCalls: agentPerformance.map((a) => ({
         agent: shortAgentLabel(a.agentName),
         fullName: a.agentName,
@@ -1949,6 +2052,873 @@ function buildDashboardPayload(allRecords, batches, overrides, mappings, setting
       activeMappings: mappings
     }
   };
+}
+function formatHourRangeLabel(hour) {
+  const h = (Math.floor(hour) % 24 + 24) % 24;
+  const next = (h + 1) % 24;
+  return `${String(h).padStart(2, "0")}:00\u2013${String(next).padStart(2, "0")}:00`;
+}
+function buildUniqueCustomerRows(cases) {
+  const map = /* @__PURE__ */ new Map();
+  for (const c of cases) {
+    const missedCount = 1 + c.repeatMissedCalls;
+    let entry = map.get(c.phoneNormalized);
+    if (!entry) {
+      entry = {
+        phoneNormalized: c.phoneNormalized,
+        phoneDisplay: c.phoneDisplay,
+        contactName: c.contactName,
+        totalMissedEvents: missedCount,
+        missedEventsBeforeRecovery: c.classification === "Recovered" ? missedCount : 0,
+        callbackAttempts: c.callbackAttempts,
+        totalCases: 1,
+        recoveredCases: c.classification === "Recovered" ? 1 : 0,
+        lostCases: c.classification === "Lost" ? 1 : 0,
+        pendingCases: c.classification === "Pending" ? 1 : 0,
+        firstMissedIso: c.missedCallIso,
+        lastMissedIso: c.lastMissedCallIso,
+        firstConnectedIso: c.connectedIso,
+        recoveryMinutes: c.recoveryMinutes,
+        connectedBy: c.connectedBy,
+        assignedAgent: c.leadOwner,
+        latestCaseKey: c.caseKey
+      };
+      map.set(c.phoneNormalized, entry);
+    } else {
+      entry.totalMissedEvents += missedCount;
+      if (c.classification === "Recovered") {
+        entry.missedEventsBeforeRecovery += missedCount;
+        entry.recoveredCases++;
+      } else if (c.classification === "Lost") {
+        entry.lostCases++;
+      } else {
+        entry.pendingCases++;
+      }
+      entry.callbackAttempts += c.callbackAttempts;
+      entry.totalCases++;
+      if (!entry.contactName && c.contactName) entry.contactName = c.contactName;
+      if (Date.parse(c.missedCallIso) < Date.parse(entry.firstMissedIso)) {
+        entry.firstMissedIso = c.missedCallIso;
+      }
+      if (Date.parse(c.lastMissedCallIso) >= Date.parse(entry.lastMissedIso)) {
+        entry.lastMissedIso = c.lastMissedCallIso;
+        entry.assignedAgent = c.leadOwner;
+        entry.latestCaseKey = c.caseKey;
+      }
+      if (c.connectedIso) {
+        if (!entry.firstConnectedIso || Date.parse(c.connectedIso) < Date.parse(entry.firstConnectedIso)) {
+          entry.firstConnectedIso = c.connectedIso;
+          entry.recoveryMinutes = c.recoveryMinutes;
+          entry.connectedBy = c.connectedBy;
+        }
+      }
+    }
+  }
+  return Array.from(map.values()).map((e) => {
+    const f = toIstParts(e.firstMissedIso);
+    const l = toIstParts(e.lastMissedIso);
+    const conn = e.firstConnectedIso ? toIstParts(e.firstConnectedIso) : null;
+    const status = e.lostCases > 0 ? "Lost" : e.pendingCases > 0 ? "Pending" : "Recovered";
+    return {
+      phoneNormalized: e.phoneNormalized,
+      phoneDisplay: e.phoneDisplay,
+      contactName: e.contactName,
+      totalMissedEvents: e.totalMissedEvents,
+      totalConnectedEvents: 0,
+      missedEventsBeforeRecovery: e.missedEventsBeforeRecovery,
+      callbackAttempts: e.callbackAttempts,
+      totalCases: e.totalCases,
+      recoveredCases: e.recoveredCases,
+      status,
+      firstMissedIso: e.firstMissedIso,
+      firstMissedLabel: `${f.displayDate} ${f.displayTime}`,
+      lastMissedIso: e.lastMissedIso,
+      lastMissedLabel: `${l.displayDate} ${l.displayTime}`,
+      firstConnectedIso: e.firstConnectedIso,
+      firstConnectedLabel: conn ? `${conn.displayDate} ${conn.displayTime}` : null,
+      recoveryMinutes: e.recoveryMinutes,
+      connectedBy: e.connectedBy,
+      assignedAgent: e.assignedAgent,
+      latestCaseKey: e.latestCaseKey
+    };
+  }).sort((a, b) => b.totalMissedEvents - a.totalMissedEvents || Date.parse(b.lastMissedIso) - Date.parse(a.lastMissedIso));
+}
+function toMissedEventLegRows(records, mappings, hourFilter) {
+  const rows = [];
+  for (const r of records) {
+    const p = toIstParts(r.timestampIso);
+    if (hourFilter !== void 0 && p.hour !== hourFilter) continue;
+    const legs = expandRecordToLegs(r, mappings);
+    for (const leg of legs) {
+      if (leg.direction !== "incoming" || leg.outcome !== "missed") continue;
+      rows.push({
+        uid: `${r.uid}-leg-${leg.legIndex}`,
+        timestampIso: r.timestampIso,
+        dateIst: p.displayDate,
+        timeIst: p.displayTime,
+        hourIndex: p.hour,
+        hourRangeLabel: formatHourRangeLabel(p.hour),
+        phoneNormalized: r.phoneNormalized,
+        phoneDisplay: formatPhoneDisplay(r.phoneNormalized, r.phoneRaw),
+        contactName: r.contactName || "",
+        agentName: leg.displayName,
+        extension: leg.extension,
+        isApprovedRoster: leg.isApprovedRoster,
+        department: r.department || "General",
+        callEvent: r.event,
+        rowStatus: r.status,
+        legStatus: "Missed",
+        durationSeconds: r.durationSeconds,
+        note: r.note,
+        isMultiLegRollover: leg.legCount > 1
+      });
+    }
+  }
+  return rows.sort((a, b) => Date.parse(b.timestampIso) - Date.parse(a.timestampIso));
+}
+function buildDrilldownPayload(allRecords, overrides, mappings, settings, filters, kind, options = {}, nowMs = Date.now()) {
+  const { cases: allCases, matchedCallbackUids } = buildAllMissedCallCases(
+    allRecords,
+    settings,
+    overrides,
+    nowMs,
+    mappings
+  );
+  const filteredRecords = filterRecords(allRecords, filters);
+  const filteredCases = filterCases(allCases, filters);
+  const connectedCountByPhone = /* @__PURE__ */ new Map();
+  for (const r of filteredRecords) {
+    if (!r.phoneNormalized || !isConnectedEvent(r)) continue;
+    connectedCountByPhone.set(
+      r.phoneNormalized,
+      (connectedCountByPhone.get(r.phoneNormalized) ?? 0) + 1
+    );
+  }
+  const uniqueCustomers = buildUniqueCustomerRows(filteredCases).map((u) => ({
+    ...u,
+    totalConnectedEvents: connectedCountByPhone.get(u.phoneNormalized) ?? 0
+  }));
+  switch (kind) {
+    case "missed_events": {
+      const missedEvents = toMissedEventLegRows(filteredRecords, mappings);
+      return {
+        kind,
+        title: "Total Incoming Missed Events",
+        subtitle: `Every incoming missed event leg (${missedEvents.length}) in the selected period \u2014 duplicate phone numbers preserved.`,
+        rowType: "missed_events",
+        totalCount: missedEvents.length,
+        totalAssociatedMissedEvents: missedEvents.length,
+        missedEvents,
+        customers: [],
+        cases: [],
+        outgoingAttempts: []
+      };
+    }
+    case "hourly_missed": {
+      const hour = options.hour !== void 0 && Number.isFinite(options.hour) ? Math.max(0, Math.min(23, Math.floor(options.hour))) : 0;
+      const range = formatHourRangeLabel(hour);
+      const missedEvents = toMissedEventLegRows(filteredRecords, mappings, hour);
+      return {
+        kind,
+        title: `Missed Calls: ${range} IST`,
+        subtitle: `All ${missedEvents.length} incoming missed call events between ${range} (never deduplicated).`,
+        rowType: "missed_events",
+        totalCount: missedEvents.length,
+        totalAssociatedMissedEvents: missedEvents.length,
+        missedEvents,
+        customers: [],
+        cases: [],
+        outgoingAttempts: []
+      };
+    }
+    case "outgoing_failed": {
+      const outgoingAttempts = [];
+      for (const r of filteredRecords) {
+        const p = toIstParts(r.timestampIso);
+        for (const leg of expandRecordToLegs(r, mappings)) {
+          if (leg.direction !== "outgoing" || leg.outcome !== "unsuccessful") continue;
+          outgoingAttempts.push({
+            uid: `${r.uid}-leg-${leg.legIndex}`,
+            timestampIso: r.timestampIso,
+            dateIst: p.displayDate,
+            timeIst: p.displayTime,
+            phoneNormalized: r.phoneNormalized,
+            phoneDisplay: formatPhoneDisplay(r.phoneNormalized, r.phoneRaw),
+            contactName: r.contactName || "",
+            agentName: leg.displayName,
+            extension: leg.extension,
+            department: r.department || "General",
+            event: r.event,
+            status: r.status,
+            durationSeconds: r.durationSeconds,
+            matchedToMissedCase: matchedCallbackUids.has(r.uid),
+            note: r.note
+          });
+        }
+      }
+      outgoingAttempts.sort((a, b) => Date.parse(b.timestampIso) - Date.parse(a.timestampIso));
+      return {
+        kind,
+        title: "Total Outgoing Failed Attempts",
+        subtitle: `${outgoingAttempts.length} unsuccessful outgoing call attempts \u2014 tracked separately from incoming missed events.`,
+        rowType: "outgoing_attempts",
+        totalCount: outgoingAttempts.length,
+        missedEvents: [],
+        customers: [],
+        cases: [],
+        outgoingAttempts
+      };
+    }
+    case "callback_attempts": {
+      const matchedPhones = new Set(filteredCases.map((c) => c.phoneNormalized));
+      const outgoingAttempts = [];
+      for (const r of filteredRecords) {
+        if (!isOutgoingCallEvent(r) || !matchedCallbackUids.has(r.uid)) continue;
+        if (!matchedPhones.has(r.phoneNormalized)) continue;
+        const p = toIstParts(r.timestampIso);
+        const leg = expandRecordToLegs(r, mappings).slice(-1)[0];
+        outgoingAttempts.push({
+          uid: r.uid,
+          timestampIso: r.timestampIso,
+          dateIst: p.displayDate,
+          timeIst: p.displayTime,
+          phoneNormalized: r.phoneNormalized,
+          phoneDisplay: formatPhoneDisplay(r.phoneNormalized, r.phoneRaw),
+          contactName: r.contactName || "",
+          agentName: leg.displayName,
+          extension: leg.extension,
+          department: r.department || "General",
+          event: r.event,
+          status: r.status,
+          durationSeconds: r.durationSeconds,
+          matchedToMissedCase: true,
+          note: r.note
+        });
+      }
+      outgoingAttempts.sort((a, b) => Date.parse(b.timestampIso) - Date.parse(a.timestampIso));
+      return {
+        kind,
+        title: "Total Callback Attempts",
+        subtitle: `${outgoingAttempts.length} outgoing callback attempts linked to missed-call customer chains.`,
+        rowType: "outgoing_attempts",
+        totalCount: outgoingAttempts.length,
+        missedEvents: [],
+        customers: [],
+        cases: [],
+        outgoingAttempts
+      };
+    }
+    case "unique_customers":
+      return {
+        kind,
+        title: "Unique Missed Customers",
+        subtitle: `${uniqueCustomers.length} distinct normalized customer phone numbers from incoming missed events.`,
+        rowType: "customers",
+        totalCount: uniqueCustomers.length,
+        totalAssociatedMissedEvents: uniqueCustomers.reduce((s, u) => s + u.totalMissedEvents, 0),
+        missedEvents: [],
+        customers: uniqueCustomers,
+        cases: [],
+        outgoingAttempts: []
+      };
+    case "connected_customers": {
+      const cases = filteredCases.filter((c) => c.classification === "Recovered");
+      const totalAssoc = cases.reduce((s, c) => s + 1 + c.repeatMissedCalls, 0);
+      return {
+        kind,
+        title: "Successfully Connected Customer Cases",
+        subtitle: `${cases.length} recovered customer chains (${totalAssoc} missed events preserved before recovery). Click any row for full call timeline.`,
+        rowType: "cases",
+        totalCount: cases.length,
+        totalAssociatedMissedEvents: totalAssoc,
+        missedEvents: [],
+        customers: [],
+        cases,
+        outgoingAttempts: []
+      };
+    }
+    case "lost_customers": {
+      const lostCustomers = uniqueCustomers.filter((u) => u.status === "Lost");
+      return {
+        kind,
+        title: "Lost Unique Customers",
+        subtitle: `${lostCustomers.length} distinct customers with no matching successful connection in the available call history past the observation window.`,
+        rowType: "customers",
+        totalCount: lostCustomers.length,
+        totalAssociatedMissedEvents: lostCustomers.reduce((s, u) => s + u.totalMissedEvents, 0),
+        missedEvents: [],
+        customers: lostCustomers,
+        cases: [],
+        outgoingAttempts: []
+      };
+    }
+    case "pending_customers": {
+      const pendingCustomers = uniqueCustomers.filter((u) => u.status === "Pending");
+      return {
+        kind,
+        title: "Pending Verification Customers",
+        subtitle: `${pendingCustomers.length} distinct customers awaiting verification within the ${settings.observationWindowHours}-hour observation window.`,
+        rowType: "customers",
+        totalCount: pendingCustomers.length,
+        totalAssociatedMissedEvents: pendingCustomers.reduce((s, u) => s + u.totalMissedEvents, 0),
+        missedEvents: [],
+        customers: pendingCustomers,
+        cases: [],
+        outgoingAttempts: []
+      };
+    }
+    case "missed_before_recovery": {
+      const recoveredCases = filteredCases.filter((c) => c.classification === "Recovered");
+      const recoveredUids = /* @__PURE__ */ new Set();
+      for (const c of recoveredCases) {
+        for (const ev of c.timeline) {
+          if (ev.kind === "first_missed" || ev.kind === "repeat_missed") {
+            recoveredUids.add(ev.uid);
+          }
+        }
+      }
+      const allMissedLegs = toMissedEventLegRows(filteredRecords, mappings);
+      const missedEvents = allMissedLegs.filter((row) => recoveredUids.has(row.uid));
+      return {
+        kind,
+        title: "Missed Events Before Recovery",
+        subtitle: `${missedEvents.length} original incoming missed events associated with ${recoveredCases.length} recovered customer chains \u2014 never subtracted.`,
+        rowType: "missed_events",
+        totalCount: missedEvents.length,
+        totalAssociatedMissedEvents: missedEvents.length,
+        missedEvents,
+        customers: [],
+        cases: [],
+        outgoingAttempts: []
+      };
+    }
+    case "recovery_bucket": {
+      const isAbove60 = options.above60 === true || options.maxMinutes === null;
+      const maxMin = options.maxMinutes ?? 60;
+      const cases = isAbove60 ? filteredCases.filter((c) => c.exclusiveBucket === "Above 60 min") : filteredCases.filter(
+        (c) => c.classification === "Recovered" && c.recoveryMinutes !== null && c.recoveryMinutes <= maxMin
+      );
+      const totalAssoc = cases.reduce((s, c) => s + 1 + c.repeatMissedCalls, 0);
+      return {
+        kind,
+        title: isAbove60 ? "Recovered Above 60 Minutes" : `Recovered Within ${maxMin} Minutes`,
+        subtitle: `${cases.length} customer chains recovered (${totalAssoc} associated missed events preserved). Click any row to inspect timeline.`,
+        rowType: "cases",
+        totalCount: cases.length,
+        totalAssociatedMissedEvents: totalAssoc,
+        missedEvents: [],
+        customers: [],
+        cases,
+        outgoingAttempts: []
+      };
+    }
+    case "never_connected": {
+      const cases = filteredCases.filter((c) => c.classification !== "Recovered");
+      const totalAssoc = cases.reduce((s, c) => s + 1 + c.repeatMissedCalls, 0);
+      return {
+        kind,
+        title: "Never Connected (Lost + Pending)",
+        subtitle: `${cases.length} unresolved customer chains (${totalAssoc} missed incoming events).`,
+        rowType: "cases",
+        totalCount: cases.length,
+        totalAssociatedMissedEvents: totalAssoc,
+        missedEvents: [],
+        customers: [],
+        cases,
+        outgoingAttempts: []
+      };
+    }
+    case "total_unique_calls":
+    case "unique_connected_calls": {
+      const onlyConnected = kind === "unique_connected_calls";
+      const byPhoneMap = /* @__PURE__ */ new Map();
+      const missedCaseByPhone = /* @__PURE__ */ new Map();
+      for (const u of uniqueCustomers) missedCaseByPhone.set(u.phoneNormalized, u);
+      for (const r of filteredRecords) {
+        if (!r.phoneNormalized) continue;
+        const legs = expandRecordToLegs(r, mappings);
+        const missedInRow = legs.filter(
+          (l) => l.direction === "incoming" && l.outcome === "missed"
+        ).length;
+        const isConn = isConnectedEvent(r);
+        const connLeg = [...legs].reverse().find((l) => l.outcome === "received" || l.outcome === "connected");
+        const lastLeg = legs[legs.length - 1];
+        let entry = byPhoneMap.get(r.phoneNormalized);
+        if (!entry) {
+          entry = {
+            phoneNormalized: r.phoneNormalized,
+            phoneDisplay: formatPhoneDisplay(r.phoneNormalized, r.phoneRaw),
+            contactName: r.contactName || "",
+            totalMissedEvents: missedInRow,
+            totalConnectedEvents: isConn ? 1 : 0,
+            firstCallIso: r.timestampIso,
+            lastCallIso: r.timestampIso,
+            assignedAgent: lastLeg?.displayName || "Unassigned",
+            connectedBy: isConn ? connLeg?.displayName || lastLeg?.displayName || null : null,
+            firstConnectedIso: isConn ? r.timestampIso : null
+          };
+          byPhoneMap.set(r.phoneNormalized, entry);
+        } else {
+          entry.totalMissedEvents += missedInRow;
+          if (isConn) {
+            entry.totalConnectedEvents++;
+            if (!entry.firstConnectedIso || Date.parse(r.timestampIso) < Date.parse(entry.firstConnectedIso)) {
+              entry.firstConnectedIso = r.timestampIso;
+              entry.connectedBy = connLeg?.displayName || lastLeg?.displayName || entry.connectedBy;
+            }
+          }
+          if (!entry.contactName && r.contactName) entry.contactName = r.contactName;
+          if (Date.parse(r.timestampIso) < Date.parse(entry.firstCallIso)) {
+            entry.firstCallIso = r.timestampIso;
+          }
+          if (Date.parse(r.timestampIso) >= Date.parse(entry.lastCallIso)) {
+            entry.lastCallIso = r.timestampIso;
+            entry.assignedAgent = lastLeg?.displayName || entry.assignedAgent;
+          }
+        }
+      }
+      const customers = Array.from(byPhoneMap.values()).filter((e) => !onlyConnected ? true : e.totalConnectedEvents > 0).map((e) => {
+        const mc = missedCaseByPhone.get(e.phoneNormalized);
+        const f = toIstParts(e.firstCallIso);
+        const l = toIstParts(e.lastCallIso);
+        const conn = e.firstConnectedIso ? toIstParts(e.firstConnectedIso) : null;
+        const status = mc ? mc.status : e.totalConnectedEvents > 0 ? "Recovered" : "Pending";
+        return {
+          phoneNormalized: e.phoneNormalized,
+          phoneDisplay: e.phoneDisplay,
+          contactName: e.contactName || mc?.contactName || "",
+          totalMissedEvents: e.totalMissedEvents,
+          totalConnectedEvents: e.totalConnectedEvents,
+          missedEventsBeforeRecovery: mc?.missedEventsBeforeRecovery ?? 0,
+          callbackAttempts: mc?.callbackAttempts ?? 0,
+          totalCases: mc?.totalCases ?? 0,
+          recoveredCases: mc?.recoveredCases ?? (e.totalConnectedEvents > 0 ? 1 : 0),
+          status,
+          firstMissedIso: e.firstCallIso,
+          firstMissedLabel: `${f.displayDate} ${f.displayTime}`,
+          lastMissedIso: e.lastCallIso,
+          lastMissedLabel: `${l.displayDate} ${l.displayTime}`,
+          firstConnectedIso: e.firstConnectedIso,
+          firstConnectedLabel: conn ? `${conn.displayDate} ${conn.displayTime}` : null,
+          recoveryMinutes: mc?.recoveryMinutes ?? null,
+          connectedBy: mc?.connectedBy ?? e.connectedBy,
+          assignedAgent: mc?.assignedAgent ?? e.assignedAgent,
+          latestCaseKey: mc?.latestCaseKey ?? ""
+        };
+      }).sort(
+        (a, b) => b.totalMissedEvents - a.totalMissedEvents || b.totalConnectedEvents - a.totalConnectedEvents || Date.parse(b.lastMissedIso) - Date.parse(a.lastMissedIso)
+      );
+      return {
+        kind,
+        title: onlyConnected ? "Unique Connected Customers" : "Total Unique Calls",
+        subtitle: onlyConnected ? `${customers.length} distinct customer phone numbers with at least one successfully connected call.` : `${customers.length} distinct normalized customer phone numbers across incoming & outgoing calls.`,
+        rowType: "customers",
+        totalCount: customers.length,
+        totalAssociatedMissedEvents: customers.reduce((s, c) => s + c.totalMissedEvents, 0),
+        missedEvents: [],
+        customers,
+        cases: [],
+        outgoingAttempts: []
+      };
+    }
+    case "unassigned_support_missed": {
+      const missedEvents = toMissedEventLegRows(filteredRecords, mappings).filter(
+        (m) => m.agentName === "Unassigned" && m.department.toLowerCase().includes("support")
+      );
+      return {
+        kind,
+        title: "Unassigned (Support Department)",
+        subtitle: `${missedEvents.length} incoming missed calls in Support Department that could not be assigned to an individual agent.`,
+        rowType: "missed_events",
+        totalCount: missedEvents.length,
+        totalAssociatedMissedEvents: missedEvents.length,
+        missedEvents,
+        customers: [],
+        cases: [],
+        outgoingAttempts: []
+      };
+    }
+  }
+}
+var RECOVERY_BUCKET_MAP = {
+  5: "0\u20135 min",
+  10: "Above 5\u201310 min",
+  15: "Above 10\u201315 min",
+  20: "Above 15\u201320 min",
+  25: "Above 20\u201325 min",
+  30: "Above 25\u201330 min",
+  60: "Above 30\u201360 min"
+};
+function calcPct(missed, incoming) {
+  if (incoming <= 0) return null;
+  return Number((missed / incoming * 100).toFixed(1));
+}
+function calcAvgSeconds(cases) {
+  const secs = cases.filter((c) => c.classification === "Recovered" && c.recoverySeconds !== null).map((c) => c.recoverySeconds);
+  if (secs.length === 0) return { count: 0, avgSeconds: null };
+  return {
+    count: secs.length,
+    avgSeconds: Math.round(secs.reduce((s, v) => s + v, 0) / secs.length)
+  };
+}
+function buildOverviewReportPayload(allRecords, overrides, mappings, settings, filters, nowMs = Date.now()) {
+  const { cases: allCases } = buildAllMissedCallCases(
+    allRecords,
+    settings,
+    overrides,
+    nowMs,
+    mappings
+  );
+  const dtFilters = {
+    startDate: filters.startDate,
+    endDate: filters.endDate,
+    startTime: filters.startTime,
+    endTime: filters.endTime
+  };
+  const filteredRecords = filterRecords(allRecords, dtFilters);
+  const filteredCases = filterCases(allCases, dtFilters);
+  const periodInfo = getPreviousPeriodDates(filters.startDate, filters.endDate, allRecords);
+  const dayMap = /* @__PURE__ */ new Map();
+  if (filters.startDate && filters.endDate) {
+    const startMs = Date.parse(`${filters.startDate}T12:00:00Z`);
+    const endMs = Date.parse(`${filters.endDate}T12:00:00Z`);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+      const spanDays = Math.floor((endMs - startMs) / 864e5);
+      if (spanDays <= 92 && spanDays === 0) {
+        const p = toIstParts(new Date(startMs).toISOString());
+        dayMap.set(p.date, { dateLabel: p.displayDate, incoming: 0, missed: 0, cases: [] });
+      }
+    }
+  }
+  const hourBuckets = Array.from({ length: 24 }, (_, hourIndex) => ({
+    hourIndex,
+    hourRangeLabel: formatHourRangeLabel(hourIndex),
+    incoming: 0,
+    missed: 0,
+    cases: []
+  }));
+  const agentTotals = /* @__PURE__ */ new Map();
+  for (const name of APPROVED_AGENTS) {
+    agentTotals.set(name, {
+      agentName: name,
+      extension: "",
+      totalCalls: 0,
+      totalMissedCalls: 0,
+      rec5: 0,
+      rec10: 0,
+      rec15: 0,
+      rec20: 0,
+      rec25: 0,
+      rec30: 0,
+      rec60: 0
+    });
+  }
+  let totalIncomingAll = 0;
+  let totalMissedAll = 0;
+  for (const r of filteredRecords) {
+    const p = toIstParts(r.timestampIso);
+    const legs = expandRecordToLegs(r, mappings);
+    let dayEntry = dayMap.get(p.date);
+    if (!dayEntry) {
+      dayEntry = { dateLabel: p.displayDate, incoming: 0, missed: 0, cases: [] };
+      dayMap.set(p.date, dayEntry);
+    }
+    for (const leg of legs) {
+      if (leg.direction === "incoming") {
+        totalIncomingAll++;
+        dayEntry.incoming++;
+        hourBuckets[p.hour].incoming++;
+        if (leg.outcome === "missed") {
+          totalMissedAll++;
+          dayEntry.missed++;
+          hourBuckets[p.hour].missed++;
+        }
+      }
+      const row = agentTotals.get(leg.displayName);
+      if (row) {
+        row.totalCalls++;
+        if (leg.extension && !row.extension) row.extension = leg.extension;
+        if (leg.direction === "incoming" && leg.outcome === "missed") {
+          row.totalMissedCalls++;
+        }
+      }
+    }
+  }
+  for (const c of filteredCases) {
+    const p = toIstParts(c.missedCallIso);
+    let dayEntry = dayMap.get(p.date);
+    if (!dayEntry) {
+      dayEntry = { dateLabel: p.displayDate, incoming: 0, missed: 0, cases: [] };
+      dayMap.set(p.date, dayEntry);
+    }
+    dayEntry.cases.push(c);
+    hourBuckets[p.hour].cases.push(c);
+    if (c.classification === "Recovered" && c.connectedBy) {
+      const aRow = agentTotals.get(c.connectedBy);
+      if (aRow) {
+        switch (c.exclusiveBucket) {
+          case "0\u20135 min":
+            aRow.rec5++;
+            break;
+          case "Above 5\u201310 min":
+            aRow.rec10++;
+            break;
+          case "Above 10\u201315 min":
+            aRow.rec15++;
+            break;
+          case "Above 15\u201320 min":
+            aRow.rec20++;
+            break;
+          case "Above 20\u201325 min":
+            aRow.rec25++;
+            break;
+          case "Above 25\u201330 min":
+            aRow.rec30++;
+            break;
+          case "Above 30\u201360 min":
+            aRow.rec60++;
+            break;
+          default:
+            break;
+        }
+      }
+    }
+  }
+  const overallDay = Array.from(dayMap.entries()).sort((a, b) => a[0].localeCompare(b[0])).map(([dateKey, d]) => {
+    const avg = calcAvgSeconds(d.cases);
+    return {
+      dateKey,
+      dateLabel: d.dateLabel,
+      totalIncomingCalls: d.incoming,
+      totalMissedCalls: d.missed,
+      missedPercentage: calcPct(d.missed, d.incoming),
+      recoveredCount: avg.count,
+      avgRecoverySeconds: avg.avgSeconds
+    };
+  });
+  const overallHour = hourBuckets.map((h) => {
+    const avg = calcAvgSeconds(h.cases);
+    return {
+      hourIndex: h.hourIndex,
+      hourRangeLabel: h.hourRangeLabel,
+      totalIncomingCalls: h.incoming,
+      totalMissedCalls: h.missed,
+      missedPercentage: calcPct(h.missed, h.incoming),
+      recoveredCount: avg.count,
+      avgRecoverySeconds: avg.avgSeconds
+    };
+  });
+  const totalAvg = calcAvgSeconds(filteredCases);
+  const overallTotal = {
+    label: "OVERALL TOTAL",
+    totalIncomingCalls: totalIncomingAll,
+    totalMissedCalls: totalMissedAll,
+    missedPercentage: calcPct(totalMissedAll, totalIncomingAll),
+    recoveredCount: totalAvg.count,
+    avgRecoverySeconds: totalAvg.avgSeconds
+  };
+  const agentRows = APPROVED_AGENTS.map((name) => agentTotals.get(name));
+  const teamTotal = {
+    agentName: "TEAM TOTAL",
+    extension: "",
+    totalCalls: agentRows.reduce((s, r) => s + r.totalCalls, 0),
+    totalMissedCalls: agentRows.reduce((s, r) => s + r.totalMissedCalls, 0),
+    rec5: agentRows.reduce((s, r) => s + r.rec5, 0),
+    rec10: agentRows.reduce((s, r) => s + r.rec10, 0),
+    rec15: agentRows.reduce((s, r) => s + r.rec15, 0),
+    rec20: agentRows.reduce((s, r) => s + r.rec20, 0),
+    rec25: agentRows.reduce((s, r) => s + r.rec25, 0),
+    rec30: agentRows.reduce((s, r) => s + r.rec30, 0),
+    rec60: agentRows.reduce((s, r) => s + r.rec60, 0)
+  };
+  return {
+    activePeriodLabel: periodInfo.activeLabel,
+    timezone: "Asia/Kolkata",
+    overallDay,
+    overallHour,
+    overallTotal,
+    agentRows,
+    teamTotal
+  };
+}
+function buildOverviewDrilldownPayload(allRecords, overrides, mappings, settings, filters, scope, params = {}, nowMs = Date.now()) {
+  const { cases: allCases } = buildAllMissedCallCases(
+    allRecords,
+    settings,
+    overrides,
+    nowMs,
+    mappings
+  );
+  const dtFilters = {
+    startDate: filters.startDate,
+    endDate: filters.endDate,
+    startTime: filters.startTime,
+    endTime: filters.endTime
+  };
+  const filteredRecords = filterRecords(allRecords, dtFilters);
+  const filteredCases = filterCases(allCases, dtFilters);
+  const toCallLegs = (opts) => {
+    const out = [];
+    for (const r of filteredRecords) {
+      const p = toIstParts(r.timestampIso);
+      if (opts.dateKey && p.date !== opts.dateKey) continue;
+      if (opts.hour !== void 0 && p.hour !== opts.hour) continue;
+      for (const leg of expandRecordToLegs(r, mappings)) {
+        if (leg.direction !== "incoming") continue;
+        if (opts.onlyMissed && leg.outcome !== "missed") continue;
+        if (opts.agentName && leg.displayName !== opts.agentName) continue;
+        out.push({
+          uid: `${r.uid}-leg-${leg.legIndex}`,
+          timestampIso: r.timestampIso,
+          dateIst: p.displayDate,
+          timeIst: p.displayTime,
+          hourIndex: p.hour,
+          hourRangeLabel: formatHourRangeLabel(p.hour),
+          phoneNormalized: r.phoneNormalized,
+          phoneDisplay: formatPhoneDisplay(r.phoneNormalized, r.phoneRaw),
+          contactName: r.contactName || "",
+          agentName: leg.displayName,
+          extension: leg.extension,
+          isApprovedRoster: leg.isApprovedRoster,
+          department: r.department || "General",
+          callEvent: r.event,
+          rowStatus: r.status,
+          legStatus: leg.outcome === "missed" ? "Missed" : "Received",
+          durationSeconds: r.durationSeconds,
+          note: r.note,
+          isMultiLegRollover: leg.legCount > 1
+        });
+      }
+    }
+    return out.sort((a, b) => Date.parse(b.timestampIso) - Date.parse(a.timestampIso));
+  };
+  switch (scope) {
+    case "day_missed": {
+      const label = params.dateKey ?? "Selected Period";
+      const callLegs = toCallLegs({ dateKey: params.dateKey, onlyMissed: true });
+      return {
+        scope,
+        title: `Missed Calls \u2014 ${label}`,
+        subtitle: `${callLegs.length} incoming missed call events (duplicate phone numbers preserved).`,
+        rowType: "call_legs",
+        totalCount: callLegs.length,
+        callLegs,
+        cases: []
+      };
+    }
+    case "hour_missed": {
+      const hour = Math.max(0, Math.min(23, Math.floor(params.hour ?? 0)));
+      const range = formatHourRangeLabel(hour);
+      const callLegs = toCallLegs({ hour, onlyMissed: true });
+      return {
+        scope,
+        title: `Missed Calls \u2014 ${range} IST`,
+        subtitle: `${callLegs.length} incoming missed call events between ${range} IST.`,
+        rowType: "call_legs",
+        totalCount: callLegs.length,
+        callLegs,
+        cases: []
+      };
+    }
+    case "hour_calls": {
+      const hour = Math.max(0, Math.min(23, Math.floor(params.hour ?? 0)));
+      const range = formatHourRangeLabel(hour);
+      const callLegs = toCallLegs({ hour, onlyMissed: false });
+      return {
+        scope,
+        title: `Incoming Call Records \u2014 ${range} IST`,
+        subtitle: `${callLegs.length} incoming call events (Connected + Missed) between ${range} IST.`,
+        rowType: "call_legs",
+        totalCount: callLegs.length,
+        callLegs,
+        cases: []
+      };
+    }
+    case "agent_missed": {
+      const agentName = params.agentName ?? "";
+      const callLegs = toCallLegs({ agentName, onlyMissed: true });
+      return {
+        scope,
+        title: `Missed Calls \u2014 ${agentName}`,
+        subtitle: `${callLegs.length} incoming missed call events attributed to ${agentName}.`,
+        rowType: "call_legs",
+        totalCount: callLegs.length,
+        callLegs,
+        cases: []
+      };
+    }
+    case "agent_recovered_bucket": {
+      const agentName = params.agentName ?? "";
+      const bucketLabel = params.bucketMinutes ? RECOVERY_BUCKET_MAP[params.bucketMinutes] : void 0;
+      const cases = filteredCases.filter(
+        (c) => c.classification === "Recovered" && c.connectedBy === agentName && (!bucketLabel || c.exclusiveBucket === bucketLabel)
+      );
+      return {
+        scope,
+        title: `Recovered by ${agentName}${bucketLabel ? ` (${bucketLabel})` : ""}`,
+        subtitle: `${cases.length} unique customer cases recovered by ${agentName}${bucketLabel ? ` in ${bucketLabel}` : ""}.`,
+        rowType: "cases",
+        totalCount: cases.length,
+        callLegs: [],
+        cases
+      };
+    }
+    case "day_recovered": {
+      const cases = filteredCases.filter(
+        (c) => c.classification === "Recovered" && (!params.dateKey || toIstParts(c.missedCallIso).date === params.dateKey)
+      );
+      return {
+        scope,
+        title: `Recovered Customers \u2014 ${params.dateKey ?? "Selected Period"}`,
+        subtitle: `${cases.length} recovered customer cases contributing to average recovery time.`,
+        rowType: "cases",
+        totalCount: cases.length,
+        callLegs: [],
+        cases
+      };
+    }
+    case "hour_recovered": {
+      const hour = Math.max(0, Math.min(23, Math.floor(params.hour ?? 0)));
+      const range = formatHourRangeLabel(hour);
+      const cases = filteredCases.filter(
+        (c) => c.classification === "Recovered" && toIstParts(c.missedCallIso).hour === hour
+      );
+      return {
+        scope,
+        title: `Recovered Customers \u2014 ${range} IST`,
+        subtitle: `${cases.length} recovered customer cases whose first missed call occurred in ${range} IST.`,
+        rowType: "cases",
+        totalCount: cases.length,
+        callLegs: [],
+        cases
+      };
+    }
+    case "total_recovered": {
+      const cases = filteredCases.filter((c) => c.classification === "Recovered");
+      return {
+        scope,
+        title: "All Recovered Customer Cases",
+        subtitle: `${cases.length} recovered customer cases contributing to overall average recovery time.`,
+        rowType: "cases",
+        totalCount: cases.length,
+        callLegs: [],
+        cases
+      };
+    }
+    case "total_missed":
+    default: {
+      const callLegs = toCallLegs({ onlyMissed: true });
+      return {
+        scope: "total_missed",
+        title: "All Incoming Missed Calls",
+        subtitle: `${callLegs.length} incoming missed call events in the selected period.`,
+        rowType: "call_legs",
+        totalCount: callLegs.length,
+        callLegs,
+        cases: []
+      };
+    }
+  }
 }
 
 // server/importParser.ts
@@ -2594,6 +3564,8 @@ function generateSampleDataset(nowMs = Date.now()) {
 }
 
 // server.ts
+dotenv.config({ path: ".env.local" });
+dotenv.config();
 var PORT = Number(process.env.PORT ?? 3e3);
 var isProd = process.env.NODE_ENV === "production";
 var app = express();
@@ -2742,6 +3714,355 @@ app.get("/api/dashboard", async (req, res, next) => {
       filters
     );
     res.json(payload);
+  } catch (err) {
+    next(err);
+  }
+});
+var VALID_OVERVIEW_SCOPES = /* @__PURE__ */ new Set([
+  "day_missed",
+  "hour_calls",
+  "hour_missed",
+  "agent_missed",
+  "agent_recovered_bucket",
+  "day_recovered",
+  "hour_recovered",
+  "total_missed",
+  "total_recovered"
+]);
+function formatAvgDuration(seconds) {
+  if (seconds === null || !Number.isFinite(seconds)) return "N/A";
+  const total = Math.max(0, Math.round(seconds));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}m ${String(s).padStart(2, "0")}s`;
+}
+function parseOverviewDrilldownQuery(query) {
+  const scopeRaw = typeof query.scope === "string" ? query.scope.trim() : "";
+  if (!VALID_OVERVIEW_SCOPES.has(scopeRaw)) return null;
+  const hourRaw = Number(query.hour);
+  const bucketRaw = Number(query.bucketMinutes);
+  return {
+    scope: scopeRaw,
+    dateKey: typeof query.dateKey === "string" && query.dateKey.trim() ? query.dateKey.trim() : void 0,
+    hour: Number.isFinite(hourRaw) ? Math.max(0, Math.min(23, Math.floor(hourRaw))) : void 0,
+    agentName: typeof query.agentName === "string" && query.agentName.trim() ? query.agentName.trim() : void 0,
+    bucketMinutes: Number.isFinite(bucketRaw) && bucketRaw > 0 ? Math.floor(bucketRaw) : void 0
+  };
+}
+app.get("/api/overview-report", async (req, res, next) => {
+  try {
+    const filters = parseFilters(req.query);
+    const snap = await getAllDataSnapshot();
+    const payload = buildOverviewReportPayload(
+      snap.callRecords,
+      snap.leadOverrides,
+      snap.agentMappings,
+      snap.settings,
+      filters
+    );
+    res.json(payload);
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/overview-drilldown", async (req, res, next) => {
+  try {
+    const parsed = parseOverviewDrilldownQuery(req.query);
+    if (!parsed) {
+      res.status(400).json({ error: "Invalid overview drilldown scope." });
+      return;
+    }
+    const filters = parseFilters(req.query);
+    const snap = await getAllDataSnapshot();
+    const payload = buildOverviewDrilldownPayload(
+      snap.callRecords,
+      snap.leadOverrides,
+      snap.agentMappings,
+      snap.settings,
+      filters,
+      parsed.scope,
+      {
+        dateKey: parsed.dateKey,
+        hour: parsed.hour,
+        agentName: parsed.agentName,
+        bucketMinutes: parsed.bucketMinutes
+      }
+    );
+    res.json(payload);
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/export/overview-drilldown", async (req, res, next) => {
+  try {
+    const parsed = parseOverviewDrilldownQuery(req.query);
+    if (!parsed) {
+      res.status(400).json({ error: "Invalid overview drilldown export scope." });
+      return;
+    }
+    const format = req.query.format === "xlsx" ? "xlsx" : "csv";
+    const filters = parseFilters(req.query);
+    const snap = await getAllDataSnapshot();
+    const payload = buildOverviewDrilldownPayload(
+      snap.callRecords,
+      snap.leadOverrides,
+      snap.agentMappings,
+      snap.settings,
+      filters,
+      parsed.scope,
+      {
+        dateKey: parsed.dateKey,
+        hour: parsed.hour,
+        agentName: parsed.agentName,
+        bucketMinutes: parsed.bucketMinutes
+      }
+    );
+    const rows = payload.rowType === "call_legs" ? payload.callLegs.map((m) => ({
+      Date: m.dateIst,
+      Time: m.timeIst,
+      Hour: m.hourRangeLabel,
+      "Phone Number": m.phoneDisplay,
+      "Contact Name": m.contactName,
+      Agent: m.agentName,
+      Extension: m.extension,
+      Department: m.department,
+      "Call Event": m.callEvent,
+      Status: m.legStatus,
+      "Row Status": m.rowStatus,
+      Note: m.note
+    })) : payload.cases.map((c) => ({
+      "Phone Number": c.phoneDisplay,
+      "Contact Name": c.contactName,
+      "First Missed Date": c.missedCallDate,
+      "First Missed Time": c.missedCallTime,
+      "Missed Events": 1 + c.repeatMissedCalls,
+      "Connected Date": c.connectedDate ?? "",
+      "Connected Time": c.connectedTime ?? "",
+      "Recovery Duration": formatAvgDuration(c.recoverySeconds),
+      "Recovery Bucket": c.exclusiveBucket,
+      "Lead Owner": c.leadOwner,
+      "Connected By": c.connectedBy ?? "",
+      Status: c.classification
+    }));
+    sendTabularExport(res, rows, `pulseline_overview_${parsed.scope}`, format, payload.title.slice(0, 31));
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/export/overview-table/:table", async (req, res, next) => {
+  try {
+    const table = req.params.table;
+    const format = req.query.format === "xlsx" ? "xlsx" : "csv";
+    const filters = parseFilters(req.query);
+    const snap = await getAllDataSnapshot();
+    const report = buildOverviewReportPayload(
+      snap.callRecords,
+      snap.leadOverrides,
+      snap.agentMappings,
+      snap.settings,
+      filters
+    );
+    if (table === "overall-day") {
+      const rows = [
+        ...report.overallDay.map((d) => ({
+          Date: d.dateLabel,
+          "Total Incoming Calls": d.totalIncomingCalls,
+          "Total Missed Calls": d.totalMissedCalls,
+          "Missed Percentage": d.missedPercentage === null ? "N/A" : `${d.missedPercentage.toFixed(1)}%`,
+          "Average Recovery Time": formatAvgDuration(d.avgRecoverySeconds)
+        })),
+        {
+          Date: report.overallTotal.label,
+          "Total Incoming Calls": report.overallTotal.totalIncomingCalls,
+          "Total Missed Calls": report.overallTotal.totalMissedCalls,
+          "Missed Percentage": report.overallTotal.missedPercentage === null ? "N/A" : `${report.overallTotal.missedPercentage.toFixed(1)}%`,
+          "Average Recovery Time": formatAvgDuration(report.overallTotal.avgRecoverySeconds)
+        }
+      ];
+      sendTabularExport(res, rows, "pulseline_overall_day_performance", format, "Overall Day");
+      return;
+    }
+    if (table === "overall-hour") {
+      const rows = [
+        ...report.overallHour.map((h) => ({
+          Hour: h.hourRangeLabel,
+          "Total Incoming Calls": h.totalIncomingCalls,
+          "Total Missed Calls": h.totalMissedCalls,
+          "Missed Percentage": h.missedPercentage === null ? "N/A" : `${h.missedPercentage.toFixed(1)}%`,
+          "Average Recovery Time": formatAvgDuration(h.avgRecoverySeconds)
+        })),
+        {
+          Hour: report.overallTotal.label,
+          "Total Incoming Calls": report.overallTotal.totalIncomingCalls,
+          "Total Missed Calls": report.overallTotal.totalMissedCalls,
+          "Missed Percentage": report.overallTotal.missedPercentage === null ? "N/A" : `${report.overallTotal.missedPercentage.toFixed(1)}%`,
+          "Average Recovery Time": formatAvgDuration(report.overallTotal.avgRecoverySeconds)
+        }
+      ];
+      sendTabularExport(res, rows, "pulseline_overall_hour_performance", format, "Overall Hour");
+      return;
+    }
+    if (table === "agents") {
+      const rows = [...report.agentRows, report.teamTotal].map((a) => ({
+        "Agent Name": a.agentName,
+        "Total Calls": a.totalCalls,
+        "Total Missed Calls": a.totalMissedCalls,
+        "Recovered Within 5 Min": a.rec5,
+        "Recovered Within 10 Min": a.rec10,
+        "Recovered Within 15 Min": a.rec15,
+        "Recovered Within 20 Min": a.rec20,
+        "Recovered Within 25 Min": a.rec25,
+        "Recovered Within 30 Min": a.rec30,
+        "Recovered Within 60 Min": a.rec60
+      }));
+      sendTabularExport(res, rows, "pulseline_agent_wise_performance", format, "Agent Performance");
+      return;
+    }
+    res.status(404).json({ error: "Unknown overview export table." });
+  } catch (err) {
+    next(err);
+  }
+});
+var VALID_DRILLDOWN_KINDS = /* @__PURE__ */ new Set([
+  "missed_events",
+  "outgoing_failed",
+  "unique_customers",
+  "connected_customers",
+  "lost_customers",
+  "pending_customers",
+  "callback_attempts",
+  "missed_before_recovery",
+  "recovery_bucket",
+  "never_connected",
+  "hourly_missed",
+  "total_unique_calls",
+  "unique_connected_calls",
+  "unassigned_support_missed"
+]);
+function parseDrilldownParams(query) {
+  const kindRaw = typeof query.kind === "string" ? query.kind.trim() : "";
+  if (!VALID_DRILLDOWN_KINDS.has(kindRaw)) return null;
+  const above60 = query.above60 === "true" || query.maxMinutes === "above60";
+  const maxMinRaw = Number(query.maxMinutes);
+  const hourRaw = Number(query.hour);
+  return {
+    kind: kindRaw,
+    above60,
+    maxMinutes: above60 ? null : Number.isFinite(maxMinRaw) && maxMinRaw > 0 ? Math.floor(maxMinRaw) : void 0,
+    hour: Number.isFinite(hourRaw) ? Math.max(0, Math.min(23, Math.floor(hourRaw))) : void 0
+  };
+}
+app.get("/api/drilldown", async (req, res, next) => {
+  try {
+    const params = parseDrilldownParams(req.query);
+    if (!params) {
+      res.status(400).json({ error: "Invalid drilldown type requested." });
+      return;
+    }
+    const filters = parseFilters(req.query);
+    const snap = await getAllDataSnapshot();
+    const payload = buildDrilldownPayload(
+      snap.callRecords,
+      snap.leadOverrides,
+      snap.agentMappings,
+      snap.settings,
+      filters,
+      params.kind,
+      { maxMinutes: params.maxMinutes, above60: params.above60, hour: params.hour }
+    );
+    res.json(payload);
+  } catch (err) {
+    next(err);
+  }
+});
+app.get("/api/export/drilldown", async (req, res, next) => {
+  try {
+    const params = parseDrilldownParams(req.query);
+    if (!params) {
+      res.status(400).json({ error: "Invalid drilldown export type requested." });
+      return;
+    }
+    const format = req.query.format === "xlsx" ? "xlsx" : "csv";
+    const filters = parseFilters(req.query);
+    const snap = await getAllDataSnapshot();
+    const payload = buildDrilldownPayload(
+      snap.callRecords,
+      snap.leadOverrides,
+      snap.agentMappings,
+      snap.settings,
+      filters,
+      params.kind,
+      { maxMinutes: params.maxMinutes, above60: params.above60, hour: params.hour }
+    );
+    let rows = [];
+    if (payload.rowType === "missed_events") {
+      rows = payload.missedEvents.map((m) => ({
+        Date: m.dateIst,
+        Time: m.timeIst,
+        Hour: m.hourRangeLabel,
+        "Phone Number": m.phoneDisplay,
+        "Contact Name": m.contactName,
+        Agent: m.agentName,
+        Extension: m.extension,
+        Department: m.department,
+        "Call Event": m.callEvent,
+        "Row Status": m.rowStatus,
+        "Leg Status": m.legStatus,
+        "Multi-Leg Rollover": m.isMultiLegRollover ? "Yes" : "No",
+        Note: m.note
+      }));
+    } else if (payload.rowType === "customers") {
+      rows = payload.customers.map((c) => ({
+        "Phone Number": c.phoneDisplay,
+        "Contact Name": c.contactName,
+        "Total Missed Events": c.totalMissedEvents,
+        "Total Connected Events": c.totalConnectedEvents ?? 0,
+        "Missed Events Before Recovery": c.missedEventsBeforeRecovery,
+        "Callback Attempts": c.callbackAttempts,
+        "First Call Date": c.firstMissedLabel,
+        "Last Call Date": c.lastMissedLabel,
+        "Lead Owner": c.assignedAgent,
+        "Connected By": c.connectedBy ?? "",
+        "Recovery Status": c.status,
+        "Recovery Time (min)": c.recoveryMinutes ?? ""
+      }));
+    } else if (payload.rowType === "outgoing_attempts") {
+      rows = payload.outgoingAttempts.map((o) => ({
+        Date: o.dateIst,
+        Time: o.timeIst,
+        "Phone Number": o.phoneDisplay,
+        "Contact Name": o.contactName,
+        Agent: o.agentName,
+        Extension: o.extension,
+        Department: o.department,
+        Event: o.event,
+        Status: o.status,
+        "Duration (sec)": o.durationSeconds,
+        "Linked to Missed Case": o.matchedToMissedCase ? "Yes" : "No",
+        Note: o.note
+      }));
+    } else {
+      rows = payload.cases.map((c) => ({
+        "Phone Number": c.phoneDisplay,
+        "Contact Name": c.contactName,
+        "First Missed Date": c.missedCallDate,
+        "First Missed Time": c.missedCallTime,
+        "Associated Missed Events": 1 + c.repeatMissedCalls,
+        "Lead Owner": c.leadOwner,
+        "Callback Attempts": c.callbackAttempts,
+        "Connected Status": c.connectedStatus,
+        "Connected Date": c.connectedDate ?? "",
+        "Connected Time": c.connectedTime ?? "",
+        "Connected By": c.connectedBy ?? "",
+        "Recovery Time (min)": c.recoveryMinutes ?? "",
+        Bucket: c.exclusiveBucket,
+        Classification: c.classification,
+        "SLA Status": c.slaStatus,
+        Notes: c.notes
+      }));
+    }
+    const slug = params.kind === "hourly_missed" ? `pulseline_missed_hour_${String(params.hour ?? 0).padStart(2, "0")}` : params.kind === "recovery_bucket" ? `pulseline_recovery_${params.above60 ? "above_60m" : `within_${params.maxMinutes ?? 60}m`}` : `pulseline_${params.kind}`;
+    sendTabularExport(res, rows, slug, format, payload.title.slice(0, 31));
   } catch (err) {
     next(err);
   }
@@ -3178,12 +4499,19 @@ app.get("/api/export/:report", async (req, res, next) => {
       case "overall-summary": {
         const er = dashboard.dataQuality.eventReconciliation;
         const rr = dashboard.dataQuality.recoveryReconciliation;
+        const cm = dashboard.coreMetrics;
         const rows = [
           { Section: "Reporting", Metric: "Reporting Period", Value: dashboard.activePeriodLabel },
-          { Section: "Event Activity", Metric: "Total Call Events", Value: er.totalCallEvents },
+          { Section: "Core Separate Metrics", Metric: "Total Incoming Missed Events", Value: cm.totalIncomingMissedEvents },
+          { Section: "Core Separate Metrics", Metric: "Total Outgoing Failed Attempts", Value: cm.totalOutgoingFailedAttempts },
+          { Section: "Core Separate Metrics", Metric: "Unique Missed Customers", Value: cm.uniqueMissedCustomers },
+          { Section: "Core Separate Metrics", Metric: "Successfully Connected Unique Customers", Value: cm.successfullyConnectedUniqueCustomers },
+          { Section: "Core Separate Metrics", Metric: "Lost Unique Customers", Value: cm.lostUniqueCustomers },
+          { Section: "Core Separate Metrics", Metric: "Pending Verification Customers", Value: cm.pendingVerificationCustomers },
+          { Section: "Core Separate Metrics", Metric: "Total Callback Attempts", Value: cm.totalCallbackAttempts },
+          { Section: "Core Separate Metrics", Metric: "Total Missed Events Before Recovery", Value: cm.totalMissedEventsBeforeRecovery },
+          { Section: "Event Activity", Metric: "Total Call Events (All Legs)", Value: er.totalCallEvents },
           { Section: "Event Activity", Metric: "Sum of Agent Call Events", Value: er.sumAgentCallEvents },
-          { Section: "Event Activity", Metric: "Total Incoming Missed Events", Value: er.totalMissedEvents },
-          { Section: "Event Activity", Metric: "Sum of Agent Missed Events", Value: er.sumAgentMissedEvents },
           { Section: "Event Activity", Metric: "Incoming Received Events", Value: er.incomingReceivedEvents },
           { Section: "Event Activity", Metric: "Outgoing Connected Events", Value: er.outgoingConnectedEvents },
           { Section: "Event Activity", Metric: "Outgoing Unsuccessful Events", Value: er.outgoingUnsuccessfulEvents },
@@ -3192,8 +4520,8 @@ app.get("/api/export/:report", async (req, res, next) => {
           { Section: "Recovery Cases", Metric: "Unique Recovered Cases", Value: rr.uniqueRecoveredCases },
           { Section: "Recovery Cases", Metric: "Unique Lost Cases", Value: rr.uniqueLostCases },
           { Section: "Recovery Cases", Metric: "Pending Verification Cases", Value: rr.pendingVerificationCases },
-          { Section: "Recovery Cases", Metric: "Recovery Rate (%)", Value: dashboard.kpis.recoveryRate.value },
-          { Section: "Recovery Cases", Metric: "Lost Lead Rate (%)", Value: dashboard.kpis.lostLeadRate.value },
+          { Section: "Recovery Cases", Metric: "Customer Recovery Rate (%)", Value: cm.uniqueCustomerRecoveryRate },
+          { Section: "Recovery Cases", Metric: "Customer Lost Rate (%)", Value: cm.uniqueCustomerLostRate },
           { Section: "Recovery Cases", Metric: "Average Recovery Time (min)", Value: dashboard.kpis.avgRecoveryTime.value },
           { Section: "Recovery Cases", Metric: "Median Recovery Time (min)", Value: dashboard.kpis.medianRecoveryTime.value },
           { Section: "Recovery Cases", Metric: "SLA Threshold (min)", Value: dashboard.settings.slaThresholdMinutes },
