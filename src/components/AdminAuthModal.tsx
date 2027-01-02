@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Lock, ShieldCheck, X } from 'lucide-react';
 import type { AdminStatusResponse } from '../../shared/constants.ts';
-import { apiGetAdminStatus, apiSetupAdmin, apiVerifyAdmin } from '../lib/api.ts';
+import { apiGetAdminStatus, apiVerifyAdmin } from '../lib/api.ts';
 
 interface AdminAuthModalProps {
   open: boolean;
@@ -18,7 +18,6 @@ export default function AdminAuthModal({
 }: AdminAuthModalProps) {
   const [status, setStatus] = useState<AdminStatusResponse | null>(null);
   const [passcode, setPasscode] = useState('');
-  const [confirmPasscode, setConfirmPasscode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -26,7 +25,6 @@ export default function AdminAuthModal({
     if (!open) return;
     setError('');
     setPasscode('');
-    setConfirmPasscode('');
     apiGetAdminStatus()
       .then((res) => setStatus(res))
       .catch(() => setError('Unable to check admin status.'));
@@ -34,27 +32,23 @@ export default function AdminAuthModal({
 
   if (!open) return null;
 
-  const isSetup = status && !status.configured;
+  const isUnconfigured = status && !status.configured;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
-    const trimmed = passcode.trim();
-    if (trimmed.length < 6) {
-      setError('Passcode must be at least 6 characters.');
+    if (isUnconfigured) {
+      setError('ADMIN_API_SECRET is not configured on the server yet.');
       return;
     }
-    if (isSetup && trimmed !== confirmPasscode.trim()) {
-      setError('Passcodes do not match.');
+    const trimmed = passcode.trim();
+    if (!trimmed) {
+      setError('Please enter the admin secret.');
       return;
     }
     setBusy(true);
     try {
-      if (isSetup) {
-        await apiSetupAdmin(trimmed);
-      } else {
-        await apiVerifyAdmin(trimmed);
-      }
+      await apiVerifyAdmin(trimmed);
       onAuthenticated(trimmed);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authorization failed.');
@@ -68,8 +62,12 @@ export default function AdminAuthModal({
       <div className="w-full max-w-md bg-white border border-slate-200 rounded-lg shadow-xl overflow-hidden">
         <div className="bg-[#0f2744] px-5 py-3.5 flex items-center justify-between text-white">
           <div className="flex items-center gap-2 text-sm font-bold">
-            {isSetup ? <ShieldCheck className="w-4 h-4 text-blue-300" /> : <Lock className="w-4 h-4 text-blue-300" />}
-            {isSetup ? 'Set Up Admin Passcode' : 'Admin Authorization Required'}
+            {isUnconfigured ? (
+              <ShieldCheck className="w-4 h-4 text-blue-300" />
+            ) : (
+              <Lock className="w-4 h-4 text-blue-300" />
+            )}
+            {isUnconfigured ? 'Admin Secret Not Configured' : 'Admin Authorization Required'}
           </div>
           <button
             type="button"
@@ -83,35 +81,22 @@ export default function AdminAuthModal({
 
         <form onSubmit={handleSubmit} className="p-5 space-y-4">
           <p className="text-xs text-slate-600 leading-relaxed">
-            {isSetup
-              ? 'Viewing dashboards is public. Create a server-hashed admin passcode (minimum 6 characters) to protect imports, batch deletions, and settings.'
-              : `Enter the admin passcode to ${actionLabel}. The passcode stays in memory for this tab only.`}
+            {isUnconfigured
+              ? 'Viewing dashboards is public. Set the ADMIN_API_SECRET environment variable in Netlify (or your server environment) to enable protected import and delete operations.'
+              : `Enter the server ADMIN_API_SECRET to ${actionLabel}. It stays in memory for this tab only.`}
           </p>
 
-          <div>
-            <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-              {isSetup ? 'New Admin Passcode' : 'Admin Passcode'}
-            </label>
-            <input
-              type="password"
-              autoFocus
-              value={passcode}
-              onChange={(e) => setPasscode(e.target.value)}
-              placeholder="Enter passcode…"
-              className="w-full h-9 px-3 text-xs border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-          </div>
-
-          {isSetup && (
+          {!isUnconfigured && (
             <div>
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                Confirm Admin Passcode
+                Admin Secret
               </label>
               <input
                 type="password"
-                value={confirmPasscode}
-                onChange={(e) => setConfirmPasscode(e.target.value)}
-                placeholder="Re-enter passcode…"
+                autoFocus
+                value={passcode}
+                onChange={(e) => setPasscode(e.target.value)}
+                placeholder="Enter ADMIN_API_SECRET…"
                 className="w-full h-9 px-3 text-xs border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
@@ -129,15 +114,17 @@ export default function AdminAuthModal({
               onClick={onClose}
               className="h-9 px-3.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
             >
-              Cancel
+              {isUnconfigured ? 'Close' : 'Cancel'}
             </button>
-            <button
-              type="submit"
-              disabled={busy || !status}
-              className="h-9 px-4 text-xs font-semibold text-white bg-[#0f2744] hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer"
-            >
-              {busy ? 'Verifying…' : isSetup ? 'Save & Unlock' : 'Unlock'}
-            </button>
+            {!isUnconfigured && (
+              <button
+                type="submit"
+                disabled={busy || !status}
+                className="h-9 px-4 text-xs font-semibold text-white bg-[#0f2744] hover:bg-slate-800 disabled:opacity-50 rounded-md cursor-pointer"
+              >
+                {busy ? 'Verifying…' : 'Unlock'}
+              </button>
+            )}
           </div>
         </form>
       </div>

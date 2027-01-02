@@ -695,9 +695,13 @@ export interface RecoveryAgentPerformanceRow {
   agentName: string;
   extension: string;
   isUnassignedRow: boolean;
-  missedCustomersOwned: number;
+  missedCallsHandled: number; // Event-wise incoming missed events handled by this agent
+  missedCustomersOwned: number; // Unique missed customers whose earliest missed event belongs to this agent
+  customersSubsequentlyReceived: number; // Unique missed customers with a subsequent inbound received call by this agent
+  customersRecoveredViaCallback: number; // Unique missed customers with a subsequent outbound connected callback by this agent
   recoveredAsMissedOwner: number;
-  recoveredAsRecoveryAgent: number;
+  lostCustomersOwned: number; // Unique missed customers owned by this agent still lost
+  recoveredAsRecoveryAgent: number; // Unique missed customers credited to this agent as first successful connection
   avgRecoverySecondsAsRecoveryAgent: number | null;
   rec5: number;
   rec10: number;
@@ -735,6 +739,30 @@ export interface CrossAgentRecoveryPair {
   avgRecoverySeconds: number | null;
 }
 
+export interface CustomerAttributionRow {
+  phoneNormalized: string;
+  phoneDisplay: string;
+  primaryAgent: string;
+  missedCallAgent: string;
+  receivingAgent: string | null;
+  receivingCallIso: string | null;
+  receivingCallLabel: string | null;
+  recoveryAgent: string | null; // Outbound callback recovery agent (null if no outbound connected callback)
+  recoveryCallIso: string | null;
+  recoveryCallLabel: string | null;
+  overallRecoveryAgent: string | null; // Agent who made the earliest subsequent successful connection (inbound or outbound)
+  recoveryChannel: 'inbound_received' | 'outbound_callback' | null;
+  firstMissedIso: string;
+  firstMissedLabel: string;
+  missedEventsCount: number;
+  firstConnectedIso: string | null;
+  firstConnectedLabel: string | null;
+  recoverySeconds: number | null;
+  status: 'Recovered' | 'Lost';
+  withinOpenWindow: boolean;
+  recoveredAfterPeriod: boolean;
+}
+
 export interface CentralDashboardPayload {
   activePeriodLabel: string;
   timezone: string;
@@ -749,6 +777,8 @@ export interface CentralDashboardPayload {
   recoverySummary: {
     actualUniqueMissed: number;
     recoveredUnique: number;
+    inboundRecoveredCount: number;
+    outboundCallbackRecoveredCount: number;
     lostUnique: number;
     pendingWithinWindow: number;
     recoveryPct: number | null;
@@ -772,22 +802,7 @@ export interface CentralDashboardPayload {
   dataQualityDiagnostics: DataQualityDiagnosticItem[];
   dailyTotalsMatchHourly: boolean;
   nonRosterAgentNames: { name: string; count: number }[];
-  customerOutcomes: {
-    phoneNormalized: string;
-    phoneDisplay: string;
-    primaryAgent: string;
-    missedCallAgent: string;
-    recoveryAgent: string | null;
-    firstMissedIso: string;
-    firstMissedLabel: string;
-    missedEventsCount: number;
-    firstConnectedIso: string | null;
-    firstConnectedLabel: string | null;
-    recoverySeconds: number | null;
-    status: 'Recovered' | 'Lost';
-    withinOpenWindow: boolean;
-    recoveredAfterPeriod: boolean;
-  }[];
+  customerOutcomes: CustomerAttributionRow[];
   hasSampleData: boolean;
 }
 

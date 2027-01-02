@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
 import multer from 'multer';
 import * as XLSX from 'xlsx';
@@ -17,17 +17,16 @@ import {
 } from '../shared/constants.ts';
 import { buildCentralDashboardPayload } from './centralEngine.ts';
 import {
+  DatabaseConfigError,
   checkDatabaseHealth,
   clearAllData,
   deleteImportBatch,
   findBatchByFingerprint,
-  getAdminPasswordHash,
   getAllDataSnapshot,
   getImportBatchesPaginated,
   insertCallRecordsIdempotent,
   saveAgentMapping,
   saveLeadOverrideWithAudit,
-  setAdminPasswordHash,
   updateSettings,
 } from './db.ts';
 import {
@@ -76,32 +75,10 @@ const VALID_DRILLDOWN_KINDS = new Set<DrilldownKind>([
   'unassigned_support_missed',
 ]);
 
-function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
-}
-
-function verifyPasswordHash(password: string, stored: string): boolean {
-  const parts = stored.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, keyHex] = parts;
-  if (!salt || !keyHex) return false;
-  try {
-    const derived = crypto.scryptSync(password, salt, 64);
-    const expected = Buffer.from(keyHex, 'hex');
-    if (derived.length !== expected.length) return false;
-    return crypto.timingSafeEqual(derived, expected);
-  } catch {
-    return false;
-  }
-}
-
 function safeEqualStrings(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf-8');
-  const bufB = Buffer.from(b, 'utf-8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  const digestA = crypto.createHash('sha256').update(a, 'utf-8').digest();
+  const digestB = crypto.createHash('sha256').update(b, 'utf-8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
 }
 
 function extractAdminToken(req: Request): string {
@@ -116,48 +93,37 @@ function extractAdminToken(req: Request): string {
   return '';
 }
 
-async function getAdminStatus(): Promise<AdminStatusResponse> {
+function getAdminStatus(): AdminStatusResponse {
   const envSecret = process.env.ADMIN_API_SECRET?.trim();
   if (envSecret) return { configured: true, source: 'env' };
-  const dbHash = await getAdminPasswordHash();
-  if (dbHash) return { configured: true, source: 'db' };
   return { configured: false, source: 'none' };
 }
 
-async function verifyAdminToken(token: string): Promise<boolean> {
+function verifyAdminToken(token: string): boolean {
   if (!token) return false;
   const envSecret = process.env.ADMIN_API_SECRET?.trim();
-  if (envSecret) {
-    return safeEqualStrings(token, envSecret);
-  }
-  const dbHash = await getAdminPasswordHash();
-  if (!dbHash) return false;
-  return verifyPasswordHash(token, dbHash);
+  if (!envSecret) return false;
+  return safeEqualStrings(token, envSecret);
 }
 
-async function requireAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    const status = await getAdminStatus();
-    if (!status.configured) {
-      res.status(401).json({
-        error: 'Admin passcode is not configured yet. Please set up an admin passcode to perform write actions.',
-        code: 'ADMIN_NOT_CONFIGURED',
-      });
-      return;
-    }
-    const token = extractAdminToken(req);
-    const ok = await verifyAdminToken(token);
-    if (!ok) {
-      res.status(401).json({
-        error: 'Admin authorization required. Please enter the valid admin passcode.',
-        code: 'ADMIN_UNAUTHORIZED',
-      });
-      return;
-    }
-    next();
-  } catch (err) {
-    next(err);
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  const status = getAdminStatus();
+  if (!status.configured) {
+    res.status(401).json({
+      error: 'ADMIN_API_SECRET is not configured on the server. Set ADMIN_API_SECRET in your environment variables to enable write actions.',
+      code: 'ADMIN_NOT_CONFIGURED',
+    });
+    return;
   }
+  const token = extractAdminToken(req);
+  if (!verifyAdminToken(token)) {
+    res.status(401).json({
+      error: 'Unauthorized write operation. Provide a valid ADMIN_API_SECRET.',
+      code: 'ADMIN_UNAUTHORIZED',
+    });
+    return;
+  }
+  next();
 }
 
 function computeFileFingerprint(buffer: Buffer): string {
@@ -328,11 +294,21 @@ export function createApiApp(): Express {
 
   app.use(express.json({ limit: '2mb' }));
 
+  const clientIpKey = (req: Request): string => {
+    const nfIp = req.headers['x-nf-client-connection-ip'];
+    if (typeof nfIp === 'string' && nfIp.trim()) return nfIp.trim();
+    const fwd = req.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+    return req.ip || 'serverless-client';
+  };
+
   const apiLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: 240,
     standardHeaders: true,
     legacyHeaders: false,
+    keyGenerator: clientIpKey,
+    validate: { ip: false, keyGeneratorIpFallback: false },
     message: { error: 'Too many requests. Please wait a moment and try again.' },
   });
 
@@ -341,6 +317,8 @@ export function createApiApp(): Express {
     max: 45,
     standardHeaders: true,
     legacyHeaders: false,
+    keyGenerator: clientIpKey,
+    validate: { ip: false, keyGeneratorIpFallback: false },
     message: { error: 'Too many update requests. Please slow down.' },
   });
 
@@ -371,6 +349,7 @@ export function createApiApp(): Express {
         mode: health.mode,
         timezone: 'Asia/Kolkata',
         latencyMs: health.latencyMs,
+        error: health.error,
       });
       return;
     }
@@ -389,69 +368,47 @@ export function createApiApp(): Express {
   });
 
   // -------------------------------------------------------------------------
-  // ADMIN AUTH (Read-only dashboard stays public; mutations require admin)
+  // ADMIN AUTH (Read-only dashboard stays public; mutations require ADMIN_API_SECRET)
   // -------------------------------------------------------------------------
-  app.get('/api/admin/status', async (_req, res, next) => {
-    try {
-      const status = await getAdminStatus();
-      res.json(status);
-    } catch (err) {
-      next(err);
-    }
+  app.get('/api/admin/status', (_req, res) => {
+    res.json(getAdminStatus());
   });
 
-  const adminPasscodeSchema = z.object({
-    passcode: z.string().min(6, 'Passcode must be at least 6 characters.').max(128),
+  app.post('/api/admin/setup', writeLimiter, (_req, res) => {
+    const status = getAdminStatus();
+    if (status.configured) {
+      res.status(409).json({
+        error: 'Admin authentication is managed by the server ADMIN_API_SECRET environment variable.',
+      });
+      return;
+    }
+    res.status(503).json({
+      error: 'ADMIN_API_SECRET must be configured in your server or Netlify environment variables.',
+      code: 'ADMIN_NOT_CONFIGURED',
+    });
   });
 
-  app.post('/api/admin/setup', writeLimiter, async (req, res, next) => {
-    try {
-      const status = await getAdminStatus();
-      if (status.configured) {
-        res.status(409).json({
-          error:
-            status.source === 'env'
-              ? 'Admin passcode is managed by the server ADMIN_API_SECRET environment variable.'
-              : 'Admin passcode has already been configured.',
-        });
-        return;
-      }
-      const parsed = adminPasscodeSchema.safeParse(req.body);
-      if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid passcode.' });
-        return;
-      }
-      const hash = hashPassword(parsed.data.passcode);
-      await setAdminPasswordHash(hash);
-      res.status(201).json({ ok: true, source: 'db' });
-    } catch (err) {
-      next(err);
+  app.post('/api/admin/verify', writeLimiter, (req, res) => {
+    const status = getAdminStatus();
+    if (!status.configured) {
+      res.status(409).json({
+        error: 'ADMIN_API_SECRET is not configured on the server.',
+        code: 'ADMIN_NOT_CONFIGURED',
+      });
+      return;
     }
-  });
-
-  app.post('/api/admin/verify', writeLimiter, async (req, res, next) => {
-    try {
-      const status = await getAdminStatus();
-      if (!status.configured) {
-        res.status(409).json({ error: 'Admin passcode is not configured yet.', code: 'ADMIN_NOT_CONFIGURED' });
-        return;
-      }
-      const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
-      const ok = await verifyAdminToken(passcode);
-      if (!ok) {
-        res.status(401).json({ error: 'Incorrect admin passcode.' });
-        return;
-      }
-      res.json({ ok: true, source: status.source });
-    } catch (err) {
-      next(err);
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (!verifyAdminToken(passcode)) {
+      res.status(401).json({ error: 'Invalid ADMIN_API_SECRET.' });
+      return;
     }
+    res.json({ ok: true, source: status.source });
   });
 
   // -------------------------------------------------------------------------
   // CENTRALIZED DUAL-COUNTING DASHBOARD (Single Source of Truth)
   // -------------------------------------------------------------------------
-  app.get('/api/central-dashboard', async (req, res, next) => {
+  const handleCentralPayload = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const filters = parseFilters(req.query as Record<string, unknown>);
       const winRaw = Number(req.query.recoveryWindowHours);
@@ -468,6 +425,75 @@ export function createApiApp(): Express {
         overrideWindow
       );
       res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  app.get('/api/central-dashboard', handleCentralPayload);
+  app.get('/api/analytics', handleCentralPayload);
+
+  app.get('/api/agent-reconciliation', async (req, res, next) => {
+    try {
+      const filters = parseFilters(req.query as Record<string, unknown>);
+      const winRaw = Number(req.query.recoveryWindowHours);
+      const overrideWindow =
+        Number.isFinite(winRaw) && winRaw >= 1 && winRaw <= 720 ? Math.floor(winRaw) : undefined;
+      const snap = await getAllDataSnapshot();
+      const payload = buildCentralDashboardPayload(
+        snap.callRecords,
+        snap.importBatches,
+        snap.agentMappings,
+        snap.settings,
+        filters,
+        Date.now(),
+        overrideWindow
+      );
+      res.json({
+        activePeriodLabel: payload.activePeriodLabel,
+        timezone: payload.timezone,
+        recoveryWindowHours: payload.recoveryWindowHours,
+        totalStoredRecords: payload.totalStoredRecords,
+        comparisonRows: payload.comparisonRows,
+        agentReconciliationRows: payload.agentReconciliationRows,
+        agentReconciliationTotal: payload.agentReconciliationTotal,
+        nonRosterAgentNames: payload.nonRosterAgentNames,
+        reconciliationChecks: payload.reconciliationChecks,
+        reconciliationAllPassed: payload.reconciliationAllPassed,
+        dataQualityDiagnostics: payload.dataQualityDiagnostics,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/recovery', async (req, res, next) => {
+    try {
+      const filters = parseFilters(req.query as Record<string, unknown>);
+      const winRaw = Number(req.query.recoveryWindowHours);
+      const overrideWindow =
+        Number.isFinite(winRaw) && winRaw >= 1 && winRaw <= 720 ? Math.floor(winRaw) : undefined;
+      const snap = await getAllDataSnapshot();
+      const payload = buildCentralDashboardPayload(
+        snap.callRecords,
+        snap.importBatches,
+        snap.agentMappings,
+        snap.settings,
+        filters,
+        Date.now(),
+        overrideWindow
+      );
+      res.json({
+        activePeriodLabel: payload.activePeriodLabel,
+        timezone: payload.timezone,
+        recoveryWindowHours: payload.recoveryWindowHours,
+        totalStoredRecords: payload.totalStoredRecords,
+        recoverySummary: payload.recoverySummary,
+        recoveryAgentRows: payload.recoveryAgentRows,
+        recoveryAgentTotal: payload.recoveryAgentTotal,
+        crossAgentPairs: payload.crossAgentPairs,
+        customerOutcomes: payload.customerOutcomes,
+      });
     } catch (err) {
       next(err);
     }
@@ -1054,7 +1080,7 @@ export function createApiApp(): Express {
   // -------------------------------------------------------------------------
   // IMPORT HISTORY (Paginated) & BATCH-SPECIFIC DELETION (Admin Protected)
   // -------------------------------------------------------------------------
-  app.get('/api/imports', async (req, res, next) => {
+  const handleListImports = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const pageRaw = Number(req.query.page);
       const pageSizeRaw = Number(req.query.pageSize);
@@ -1068,9 +1094,9 @@ export function createApiApp(): Express {
     } catch (err) {
       next(err);
     }
-  });
+  };
 
-  app.delete('/api/imports/:batchId', writeLimiter, requireAdmin, async (req, res, next) => {
+  const handleDeleteImportBatch = async (req: Request, res: Response, next: NextFunction) => {
     try {
       const batchId = decodeURIComponent(req.params.batchId ?? '').trim();
       if (!batchId || batchId.length > 120) {
@@ -1091,7 +1117,13 @@ export function createApiApp(): Express {
     } catch (err) {
       next(err);
     }
-  });
+  };
+
+  app.get('/api/imports', handleListImports);
+  app.get('/api/import-history', handleListImports);
+
+  app.delete('/api/imports/:batchId', writeLimiter, requireAdmin, handleDeleteImportBatch);
+  app.delete('/api/import-history/:batchId', writeLimiter, requireAdmin, handleDeleteImportBatch);
 
   app.post('/api/imports/reprocess', writeLimiter, requireAdmin, async (_req, res, next) => {
     try {
@@ -1162,111 +1194,112 @@ export function createApiApp(): Express {
     }
   });
 
-  app.post(
-    '/api/imports/confirm',
-    writeLimiter,
-    requireAdmin,
-    upload.single('file'),
-    async (req, res, next) => {
-      try {
-        if (!req.file) {
-          res.status(400).json({ error: 'Uploaded file is required to confirm import.' });
-          return;
-        }
-        const fileFingerprint = computeFileFingerprint(req.file.buffer);
-        const existingBatch = await findBatchByFingerprint(fileFingerprint);
-        if (existingBatch) {
-          res.status(409).json({
-            error: `Duplicate file detected. This exact file was already uploaded as "${existingBatch.fileName}" (Batch ID: ${existingBatch.id}) on ${new Date(existingBatch.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST.`,
-            duplicateBatch: {
-              id: existingBatch.id,
-              fileName: existingBatch.fileName,
-              createdAt: existingBatch.createdAt,
-            },
-          });
-          return;
-        }
+  const handleImportUpload = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      if (!req.file) {
+        res.status(400).json({ error: 'Uploaded CSV or Excel file is required.' });
+        return;
+      }
+      const fileFingerprint = computeFileFingerprint(req.file.buffer);
+      const existingBatch = await findBatchByFingerprint(fileFingerprint);
+      if (existingBatch) {
+        res.status(409).json({
+          error: `Duplicate file detected. This exact file was already uploaded as "${existingBatch.fileName}" (Batch ID: ${existingBatch.id}) on ${new Date(existingBatch.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST.`,
+          duplicateBatch: {
+            id: existingBatch.id,
+            fileName: existingBatch.fileName,
+            createdAt: existingBatch.createdAt,
+          },
+        });
+        return;
+      }
 
-        const fileTypeRaw = typeof req.body.fileType === 'string' ? req.body.fileType : '';
-        const mappingRaw = typeof req.body.mapping === 'string' ? req.body.mapping : '{}';
+      const fileTypeRaw = typeof req.body?.fileType === 'string' ? req.body.fileType : '';
+      const mappingRaw = typeof req.body?.mapping === 'string' ? req.body.mapping : '';
 
-        let mapping: Record<string, string> = {};
+      const sheet = parseUploadedBuffer(req.file.buffer, req.file.originalname);
+      const fileType: ImportFileType =
+        fileTypeRaw === 'missed_call_details' || fileTypeRaw === 'call_records'
+          ? fileTypeRaw
+          : sheet.detectedType;
+
+      let mapping: Record<string, string> = sheet.suggestedMapping;
+      if (mappingRaw.trim()) {
         try {
           const parsed = JSON.parse(mappingRaw);
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const custom: Record<string, string> = {};
             for (const [k, v] of Object.entries(parsed)) {
-              if (typeof v === 'string') mapping[k] = v;
+              if (typeof v === 'string') custom[k] = v;
             }
+            if (Object.keys(custom).length > 0) mapping = custom;
           }
         } catch {
           res.status(400).json({ error: 'Invalid column mapping format.' });
           return;
         }
+      }
 
-        const sheet = parseUploadedBuffer(req.file.buffer, req.file.originalname);
-        const fileType: ImportFileType =
-          fileTypeRaw === 'missed_call_details' || fileTypeRaw === 'call_records'
-            ? fileTypeRaw
-            : sheet.detectedType;
+      const snap = await getAllDataSnapshot();
+      const existingUids = new Set(snap.callRecords.map((r) => r.uid));
+      const batchId = `IMP-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
 
-        const snap = await getAllDataSnapshot();
-        const existingUids = new Set(snap.callRecords.map((r) => r.uid));
-        const batchId = `IMP-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      const built = buildRecordsFromParsedRows(
+        sheet.rows,
+        fileType,
+        mapping,
+        batchId,
+        snap.agentMappings,
+        existingUids
+      );
 
-        const built = buildRecordsFromParsedRows(
-          sheet.rows,
-          fileType,
-          mapping,
-          batchId,
-          snap.agentMappings,
-          existingUids
-        );
+      const batch: ImportBatch = {
+        id: batchId,
+        fileName: req.file.originalname.slice(0, 200),
+        fileType,
+        format: sheet.format,
+        totalRows: sheet.rows.length,
+        validRows: built.records.length,
+        importedRows: 0,
+        duplicateRows: built.duplicateInFileOrDb,
+        invalidRows: built.invalidRows,
+        rejectedRows: built.invalidRows,
+        failedRows: built.failedRows,
+        status: 'completed',
+        fileFingerprint,
+        unmappedAgents: built.unmappedAgents,
+        columnMapping: mapping,
+        notes: '',
+        createdAt: new Date().toISOString(),
+      };
 
-        const batch: ImportBatch = {
-          id: batchId,
-          fileName: req.file.originalname.slice(0, 200),
-          fileType,
-          format: sheet.format,
+      const result = await insertCallRecordsIdempotent(batch, built.records);
+
+      res.status(201).json({
+        batch: {
+          ...batch,
+          importedRows: result.imported,
+          duplicateRows: built.duplicateInFileOrDb + result.duplicates,
+        },
+        summary: {
           totalRows: sheet.rows.length,
           validRows: built.records.length,
-          importedRows: 0,
-          duplicateRows: built.duplicateInFileOrDb,
+          importedRows: result.imported,
+          duplicateRows: built.duplicateInFileOrDb + result.duplicates,
           invalidRows: built.invalidRows,
           rejectedRows: built.invalidRows,
           failedRows: built.failedRows,
-          status: 'completed',
-          fileFingerprint,
           unmappedAgents: built.unmappedAgents,
-          columnMapping: mapping,
-          notes: '',
-          createdAt: new Date().toISOString(),
-        };
-
-        const result = await insertCallRecordsIdempotent(batch, built.records);
-
-        res.status(201).json({
-          batch: {
-            ...batch,
-            importedRows: result.imported,
-            duplicateRows: built.duplicateInFileOrDb + result.duplicates,
-          },
-          summary: {
-            totalRows: sheet.rows.length,
-            validRows: built.records.length,
-            importedRows: result.imported,
-            duplicateRows: built.duplicateInFileOrDb + result.duplicates,
-            invalidRows: built.invalidRows,
-            rejectedRows: built.invalidRows,
-            failedRows: built.failedRows,
-            unmappedAgents: built.unmappedAgents,
-            validationErrors: built.validationErrors,
-          },
-        });
-      } catch (err) {
-        next(err);
-      }
+          validationErrors: built.validationErrors,
+        },
+      });
+    } catch (err) {
+      next(err);
     }
-  );
+  };
+
+  app.post('/api/imports/confirm', writeLimiter, requireAdmin, upload.single('file'), handleImportUpload);
+  app.post('/api/import', writeLimiter, requireAdmin, upload.single('file'), handleImportUpload);
 
   const agentMappingSchema = z.object({
     rawName: z.string().min(1).max(120),
@@ -1419,9 +1452,13 @@ export function createApiApp(): Express {
             central.recoveryAgentTotal,
           ].map((r) => ({
             'Agent Name': r.agentName,
+            'Missed Calls Handled': r.missedCallsHandled,
             'Missed Customers Owned': r.missedCustomersOwned,
+            'Customers Received (Inbound)': r.customersSubsequentlyReceived,
+            'Customers Recovered (Callback)': r.customersRecoveredViaCallback,
             'Recovered (As Missed Owner)': r.recoveredAsMissedOwner,
-            'Recovered (As Recovery Agent)': r.recoveredAsRecoveryAgent,
+            'Unique Recovered (First Connection)': r.recoveredAsRecoveryAgent,
+            'Unique Still Lost': r.lostCustomersOwned,
             'Avg Recovery Time (Recovery Agent)': formatAvgDuration(
               r.avgRecoverySecondsAsRecoveryAgent
             ),
@@ -1435,6 +1472,23 @@ export function createApiApp(): Express {
             'Above 60 Min': r.recAbove60,
           }));
           sendTabularExport(res, rows, 'pulseline_recovery_analysis', format, 'Recovery Analysis');
+          return;
+        }
+
+        case 'customer-attribution': {
+          const rows = central.customerOutcomes.map((c) => ({
+            'Customer Number': c.phoneDisplay,
+            'First Missed Call Date/Time': c.firstMissedLabel,
+            'Missed Call Agent': c.missedCallAgent,
+            'Total Missed Events': c.missedEventsCount,
+            'Receiving Agent': c.receivingAgent ?? '—',
+            'Receiving Call Date/Time': c.receivingCallLabel ?? '—',
+            'Recovery Agent': c.recoveryAgent ?? '—',
+            'Recovery Date/Time': c.recoveryCallLabel ?? '—',
+            'Recovery Status': c.status,
+            'Recovery Time': formatAvgDuration(c.recoverySeconds),
+          }));
+          sendTabularExport(res, rows, 'pulseline_customer_attribution', format, 'Customer Attribution');
           return;
         }
 
@@ -1598,10 +1652,47 @@ export function createApiApp(): Express {
     }
   });
 
+  // Guarantee JSON 404 for unknown /api/* routes (never fall through to HTML SPA 404)
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+      code: 'API_NOT_FOUND',
+    });
+  });
+
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('API Error:', err);
+    console.error('API Error:', err instanceof Error ? err.message : err);
+    if (err instanceof DatabaseConfigError) {
+      res.status(503).json({
+        error: err.message,
+        code: err.code,
+      });
+      return;
+    }
     if (err instanceof multer.MulterError) {
       res.status(400).json({ error: `File upload error: ${err.message}` });
+      return;
+    }
+    const errCode =
+      err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+    if (errCode === '28P01') {
+      res.status(503).json({
+        error: 'Database authentication failed. Verify DATABASE_URL (and DATABASE_URL_UNPOOLED if set) credentials.',
+        code: 'DATABASE_AUTH_FAILED',
+      });
+      return;
+    }
+    if (
+      errCode === 'ECONNREFUSED' ||
+      errCode === 'ENOTFOUND' ||
+      errCode === 'ETIMEDOUT' ||
+      errCode === '3D000' ||
+      errCode === '57P03'
+    ) {
+      res.status(503).json({
+        error: 'Unable to connect to Neon PostgreSQL database. Verify DATABASE_URL and network connectivity.',
+        code: 'DATABASE_UNAVAILABLE',
+      });
       return;
     }
     const message =

@@ -6,7 +6,7 @@ Built for **MaxPetZ Hospitals Pvt. Ltd.** to monitor MyOperator calling performa
 
 - **Frontend**: React 19, TypeScript, Tailwind CSS v4, Recharts, Lucide React (Vite).
 - **Backend**: Node.js + Express REST API with Zod validation, Helmet security headers, rate limiting, and CSV/XLSX formula-injection protection.
-- **Database**: **Neon Serverless PostgreSQL** (via `pg` connection pool and parameterized SQL). When `DATABASE_URL` is not configured in local preview environments, the repository automatically falls back to an atomic local file store (`./data/pulseline-store.json`) so all features work out of the box.
+- **Database**: **Neon Serverless PostgreSQL** (via `pg` connection pool and parameterized SQL using `DATABASE_URL`). Permanent local filesystem storage is disabled so serverless deployments (Netlify Functions) never attempt to create `/var/task/data`.
 - **Timezone**: All reporting periods, daily/weekly/monthly rollups, and timestamps are calculated in **Asia/Kolkata (IST, UTC+05:30)**.
 
 ## Application Modules (10 Sidebar Views)

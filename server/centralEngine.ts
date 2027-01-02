@@ -162,36 +162,82 @@ export function buildCentralDashboardPayload(
   // Sort chronologically for deterministic earliest-event attribution
   periodLegs.sort((a, b) => a.tsMs - b.tsMs || a.leg.legIndex - b.leg.legIndex);
 
-  // Build full-dataset index of qualifying CONNECTED events per normalized phone
-  // (so recovery is checked BOTH within the reporting period AND after the reporting period!)
-  const connectedByPhone = new Map<
-    string,
-    { tsMs: number; iso: string; agentSlot: string; rawAgent: string; record: CallRecord }[]
-  >();
+  // Build full-dataset indexes of qualifying connected events per normalized phone,
+  // strictly separated by direction:
+  //   - inboundReceivedByPhone: customer called back and an agent RECEIVED the inbound call
+  //   - outboundCallbackByPhone: an agent made an OUTBOUND callback and CONNECTED
+  // (Searches allRecords so post-period connections also recover prior missed calls.)
+  interface ConnectedEventRef {
+    tsMs: number;
+    iso: string;
+    agentSlot: string;
+    rawAgent: string;
+    channel: 'inbound_received' | 'outbound_callback';
+    record: CallRecord;
+  }
+
+  const inboundReceivedByPhone = new Map<string, ConnectedEventRef[]>();
+  const outboundCallbackByPhone = new Map<string, ConnectedEventRef[]>();
+
   for (const r of allRecords) {
     const phone = normalizePhone(r.phoneNormalized || r.phoneRaw);
     if (!phone) continue;
     const tsMs = Date.parse(r.timestampIso);
     if (!Number.isFinite(tsMs)) continue;
     const legs = expandRecordToLegs(r, agentMappings);
-    // Only qualifying connected/received call legs count as recovery (unsuccessful callbacks NEVER recover)
-    const connectedLeg = legs.find(
-      (l) => l.outcome === 'received' || l.outcome === 'connected'
+
+    const inboundLeg = legs.find(
+      (l) => l.direction === 'incoming' && l.outcome === 'received'
     );
-    if (connectedLeg || (!legs.length && isConnectedEvent(r))) {
-      const slot = connectedLeg ? canonicalSlot(connectedLeg) : UNASSIGNED_LABEL;
-      const list = connectedByPhone.get(phone) ?? [];
+    const outboundLeg = legs.find(
+      (l) => l.direction === 'outgoing' && l.outcome === 'connected'
+    );
+
+    if (inboundLeg) {
+      const list = inboundReceivedByPhone.get(phone) ?? [];
       list.push({
         tsMs,
         iso: r.timestampIso,
-        agentSlot: slot,
-        rawAgent: connectedLeg?.displayName ?? UNASSIGNED_LABEL,
+        agentSlot: canonicalSlot(inboundLeg),
+        rawAgent: inboundLeg.displayName,
+        channel: 'inbound_received',
         record: r,
       });
-      connectedByPhone.set(phone, list);
+      inboundReceivedByPhone.set(phone, list);
+    }
+
+    if (outboundLeg) {
+      const list = outboundCallbackByPhone.get(phone) ?? [];
+      list.push({
+        tsMs,
+        iso: r.timestampIso,
+        agentSlot: canonicalSlot(outboundLeg),
+        rawAgent: outboundLeg.displayName,
+        channel: 'outbound_callback',
+        record: r,
+      });
+      outboundCallbackByPhone.set(phone, list);
+    }
+
+    if (!legs.length && isConnectedEvent(r)) {
+      const isOut = isOutgoingCallEvent(r);
+      const target = isOut ? outboundCallbackByPhone : inboundReceivedByPhone;
+      const list = target.get(phone) ?? [];
+      list.push({
+        tsMs,
+        iso: r.timestampIso,
+        agentSlot: UNASSIGNED_LABEL,
+        rawAgent: UNASSIGNED_LABEL,
+        channel: isOut ? 'outbound_callback' : 'inbound_received',
+        record: r,
+      });
+      target.set(phone, list);
     }
   }
-  for (const list of connectedByPhone.values()) {
+  for (const list of inboundReceivedByPhone.values()) {
+    list.sort((a, b) => a.tsMs - b.tsMs);
+  }
+  for (const list of outboundCallbackByPhone.values()) {
     list.sort((a, b) => a.tsMs - b.tsMs);
   }
 
@@ -247,7 +293,14 @@ export function buildCentralDashboardPayload(
     phoneDisplay: string;
     primaryAgent: string;
     missedCallAgent: string;
-    recoveryAgent: string | null;
+    receivingAgent: string | null;
+    receivingCallIso: string | null;
+    receivingCallLabel: string | null;
+    recoveryAgent: string | null; // Outbound callback recovery agent
+    recoveryCallIso: string | null;
+    recoveryCallLabel: string | null;
+    overallRecoveryAgent: string | null; // First successful connection agent (inbound or outbound)
+    recoveryChannel: 'inbound_received' | 'outbound_callback' | null;
     firstMissedIso: string;
     firstMissedLabel: string;
     firstMissedMs: number;
@@ -262,8 +315,15 @@ export function buildCentralDashboardPayload(
     recoveredAfterPeriod: boolean;
   }
 
+  const formatIstLabel = (iso: string) => {
+    const p = toIstParts(iso);
+    return `${p.displayDate} · ${p.displayTime}`;
+  };
+
   const customerOutcomes: CustomerOutcomeInternal[] = [];
   let recoveredUnique = 0;
+  let inboundRecoveredCount = 0;
+  let outboundCallbackRecoveredCount = 0;
   let lostUnique = 0;
   let pendingWithinWindow = 0;
   let postPeriodRecoveredCount = 0;
@@ -274,18 +334,35 @@ export function buildCentralDashboardPayload(
     const phoneDisplay = formatPhoneDisplay(phone, info.earliest.leg.record.phoneRaw);
     const firstMissedLabel = `${info.earliest.dateLabel} · ${info.earliest.displayTime}`;
 
-    // Find earliest qualifying connected event strictly after first missed event
-    const candidates = connectedByPhone.get(phone) ?? [];
-    const match = candidates.find((c) => c.tsMs > firstMissedMs);
+    // Earliest qualifying INBOUND RECEIVED call strictly after first missed call
+    const firstReceiving = (inboundReceivedByPhone.get(phone) ?? []).find(
+      (c) => c.tsMs > firstMissedMs
+    ) ?? null;
 
-    const isRecovered = Boolean(match);
-    const recoverySeconds =
-      match ? Math.max(0, Math.round((match.tsMs - firstMissedMs) / 1000)) : null;
-    const recoveredAfterPeriod = match ? match.tsMs > periodEndMs : false;
+    // Earliest qualifying OUTBOUND CONNECTED CALLBACK strictly after first missed call
+    const firstCallback = (outboundCallbackByPhone.get(phone) ?? []).find(
+      (c) => c.tsMs > firstMissedMs
+    ) ?? null;
+
+    // First successful connection across BOTH channels determines recovery time & unique outcome
+    let firstConnection: ConnectedEventRef | null = null;
+    if (firstReceiving && firstCallback) {
+      firstConnection = firstReceiving.tsMs <= firstCallback.tsMs ? firstReceiving : firstCallback;
+    } else {
+      firstConnection = firstReceiving ?? firstCallback;
+    }
+
+    const isRecovered = Boolean(firstConnection);
+    const recoverySeconds = firstConnection
+      ? Math.max(0, Math.round((firstConnection.tsMs - firstMissedMs) / 1000))
+      : null;
+    const recoveredAfterPeriod = firstConnection ? firstConnection.tsMs > periodEndMs : false;
     const withinOpenWindow = !isRecovered && nowMs - firstMissedMs < recoveryWindowMs;
 
-    if (isRecovered) {
+    if (isRecovered && firstConnection) {
       recoveredUnique++;
+      if (firstConnection.channel === 'inbound_received') inboundRecoveredCount++;
+      else outboundCallbackRecoveredCount++;
       if (recoverySeconds !== null) recoverySecondsList.push(recoverySeconds);
       if (recoveredAfterPeriod) postPeriodRecoveredCount++;
     } else {
@@ -297,18 +374,23 @@ export function buildCentralDashboardPayload(
       phoneNormalized: phone,
       phoneDisplay,
       primaryAgent: info.earliest.slot,
-      missedCallAgent: info.earliest.slot,
-      recoveryAgent: match ? match.agentSlot : null,
+      missedCallAgent: info.earliest.slot, // Preserved permanently; never overwritten by receiving/recovery agent
+      receivingAgent: firstReceiving ? firstReceiving.agentSlot : null,
+      receivingCallIso: firstReceiving ? firstReceiving.iso : null,
+      receivingCallLabel: firstReceiving ? formatIstLabel(firstReceiving.iso) : null,
+      recoveryAgent: firstCallback ? firstCallback.agentSlot : null,
+      recoveryCallIso: firstCallback ? firstCallback.iso : null,
+      recoveryCallLabel: firstCallback ? formatIstLabel(firstCallback.iso) : null,
+      overallRecoveryAgent: firstConnection ? firstConnection.agentSlot : null,
+      recoveryChannel: firstConnection ? firstConnection.channel : null,
       firstMissedIso: info.earliest.leg.record.timestampIso,
       firstMissedLabel,
       firstMissedMs,
       dateKey: info.earliest.dateKey,
       hourIndex: info.earliest.hourIndex,
       missedEventsCount: info.missedEventsCount,
-      firstConnectedIso: match ? match.iso : null,
-      firstConnectedLabel: match
-        ? `${toIstParts(match.iso).displayDate} · ${toIstParts(match.iso).displayTime}`
-        : null,
+      firstConnectedIso: firstConnection ? firstConnection.iso : null,
+      firstConnectedLabel: firstConnection ? formatIstLabel(firstConnection.iso) : null,
       recoverySeconds,
       status: isRecovered ? 'Recovered' : 'Lost',
       withinOpenWindow,
@@ -463,7 +545,7 @@ export function buildCentralDashboardPayload(
   };
 
   // -------------------------------------------------------------------------
-  // 4. AGENT RECOVERY PERFORMANCE (Missed Call Agent vs Recovery Agent + Cumulative Buckets)
+  // 4. AGENT RECOVERY PERFORMANCE (Missed Call Agent vs Receiving Agent vs Recovery Agent)
   // -------------------------------------------------------------------------
   const recAgentMap = new Map<string, RecoveryAgentPerformanceRow>();
   const recAgentTimes = new Map<string, number[]>();
@@ -472,8 +554,12 @@ export function buildCentralDashboardPayload(
       agentName: slot,
       extension: extensionByAgent.get(slot) ?? '',
       isUnassignedRow: slot === UNASSIGNED_LABEL,
+      missedCallsHandled: agentMissedEvents.get(slot) ?? 0,
       missedCustomersOwned: 0,
+      customersSubsequentlyReceived: 0,
+      customersRecoveredViaCallback: 0,
       recoveredAsMissedOwner: 0,
+      lostCustomersOwned: 0,
       recoveredAsRecoveryAgent: 0,
       avgRecoverySecondsAsRecoveryAgent: null,
       rec5: 0,
@@ -499,14 +585,26 @@ export function buildCentralDashboardPayload(
     if (ownerRow) {
       ownerRow.missedCustomersOwned++;
       if (co.status === 'Recovered') ownerRow.recoveredAsMissedOwner++;
+      else ownerRow.lostCustomersOwned++;
     }
 
-    if (co.status === 'Recovered' && co.recoveryAgent && co.recoverySeconds !== null) {
+    // Separate channel attribution (inbound receiving vs outbound callback)
+    if (co.receivingAgent) {
+      const recvRow = recAgentMap.get(co.receivingAgent);
+      if (recvRow) recvRow.customersSubsequentlyReceived++;
+    }
+    if (co.recoveryAgent) {
+      const cbRow = recAgentMap.get(co.recoveryAgent);
+      if (cbRow) cbRow.customersRecoveredViaCallback++;
+    }
+
+    // First-connection unique recovery credit (strictly 1 credit per recovered unique customer)
+    if (co.status === 'Recovered' && co.overallRecoveryAgent && co.recoverySeconds !== null) {
       const minutes = co.recoverySeconds / 60;
-      const recRow = recAgentMap.get(co.recoveryAgent);
+      const recRow = recAgentMap.get(co.overallRecoveryAgent);
       if (recRow) {
         recRow.recoveredAsRecoveryAgent++;
-        recAgentTimes.get(co.recoveryAgent)?.push(co.recoverySeconds);
+        recAgentTimes.get(co.overallRecoveryAgent)?.push(co.recoverySeconds);
         // Cumulative buckets (5, 10, 15, 20, 25, 30, 60 Min)
         if (minutes <= 5) recRow.rec5++;
         if (minutes <= 10) recRow.rec10++;
@@ -523,10 +621,10 @@ export function buildCentralDashboardPayload(
       }
       if (minutes > 60) above60Count++;
 
-      const pairKey = `${co.missedCallAgent}||${co.recoveryAgent}`;
+      const pairKey = `${co.missedCallAgent}||${co.overallRecoveryAgent}`;
       const existingPair = pairCounts.get(pairKey) ?? {
         missed: co.missedCallAgent,
-        recovery: co.recoveryAgent,
+        recovery: co.overallRecoveryAgent,
         times: [],
         count: 0,
       };
@@ -548,8 +646,18 @@ export function buildCentralDashboardPayload(
     agentName: 'TEAM TOTAL',
     extension: '',
     isUnassignedRow: false,
+    missedCallsHandled: recoveryAgentRows.reduce((s, r) => s + r.missedCallsHandled, 0),
     missedCustomersOwned: recoveryAgentRows.reduce((s, r) => s + r.missedCustomersOwned, 0),
+    customersSubsequentlyReceived: recoveryAgentRows.reduce(
+      (s, r) => s + r.customersSubsequentlyReceived,
+      0
+    ),
+    customersRecoveredViaCallback: recoveryAgentRows.reduce(
+      (s, r) => s + r.customersRecoveredViaCallback,
+      0
+    ),
     recoveredAsMissedOwner: recoveryAgentRows.reduce((s, r) => s + r.recoveredAsMissedOwner, 0),
+    lostCustomersOwned: recoveryAgentRows.reduce((s, r) => s + r.lostCustomersOwned, 0),
     recoveredAsRecoveryAgent: recoveryAgentRows.reduce(
       (s, r) => s + r.recoveredAsRecoveryAgent,
       0
@@ -657,7 +765,7 @@ export function buildCentralDashboardPayload(
   };
 
   // -------------------------------------------------------------------------
-  // 6. AUTOMATED LIVE RECONCILIATION CHECKS (7 checks — never faked!)
+  // 6. AUTOMATED LIVE RECONCILIATION CHECKS (9 checks — never faked!)
   // -------------------------------------------------------------------------
   const reconciliationChecks: ReconciliationCheckItem[] = [
     {
@@ -726,6 +834,24 @@ export function buildCentralDashboardPayload(
         (dailyTotalIncoming + dailyTotalMissed + dailyTotalRecovered),
       passed: dailyTotalsMatchHourly,
       detail: `Daily (${dailyTotalIncoming}/${dailyTotalMissed}/${dailyTotalRecovered}) vs Hourly (${hourlyTotalIncoming}/${hourlyTotalMissed}/${hourlyTotalRecovered}).`,
+    },
+    {
+      id: 'channel_attribution_balance',
+      label: 'Inbound Received First + Outbound Callback First = Recovered Unique',
+      expected: recoveredUnique,
+      actual: inboundRecoveredCount + outboundCallbackRecoveredCount,
+      delta: inboundRecoveredCount + outboundCallbackRecoveredCount - recoveredUnique,
+      passed: inboundRecoveredCount + outboundCallbackRecoveredCount === recoveredUnique,
+      detail: `Inbound received first (${inboundRecoveredCount}) + Outbound callback first (${outboundCallbackRecoveredCount}).`,
+    },
+    {
+      id: 'agent_lost_balance',
+      label: 'Sum(Unique Lost per Agent) = Lost Unique',
+      expected: lostUnique,
+      actual: recoveryAgentTotal.lostCustomersOwned,
+      delta: recoveryAgentTotal.lostCustomersOwned - lostUnique,
+      passed: recoveryAgentTotal.lostCustomersOwned === lostUnique,
+      detail: 'Each lost unique customer remains attributed to their original Missed Call Agent.',
     },
   ];
 
@@ -900,6 +1026,8 @@ export function buildCentralDashboardPayload(
     recoverySummary: {
       actualUniqueMissed,
       recoveredUnique,
+      inboundRecoveredCount,
+      outboundCallbackRecoveredCount,
       lostUnique,
       pendingWithinWindow,
       recoveryPct: pctOrNull(recoveredUnique, actualUniqueMissed),
@@ -931,7 +1059,14 @@ export function buildCentralDashboardPayload(
       phoneDisplay: c.phoneDisplay,
       primaryAgent: c.primaryAgent,
       missedCallAgent: c.missedCallAgent,
+      receivingAgent: c.receivingAgent,
+      receivingCallIso: c.receivingCallIso,
+      receivingCallLabel: c.receivingCallLabel,
       recoveryAgent: c.recoveryAgent,
+      recoveryCallIso: c.recoveryCallIso,
+      recoveryCallLabel: c.recoveryCallLabel,
+      overallRecoveryAgent: c.overallRecoveryAgent,
+      recoveryChannel: c.recoveryChannel,
       firstMissedIso: c.firstMissedIso,
       firstMissedLabel: c.firstMissedLabel,
       missedEventsCount: c.missedEventsCount,

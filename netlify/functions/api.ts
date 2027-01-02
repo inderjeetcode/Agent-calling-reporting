@@ -6,20 +6,45 @@ const app = createApiApp();
 const serverlessHandler = serverless(app, {
   binary: [
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'application/vnd.ms-excel',
     'application/octet-stream',
     'image/png',
   ],
 });
 
-export const handler = async (event: any, context: any) => {
-  // Normalize Netlify redirect path so Express routes always receive /api/*
-  if (event && typeof event.path === 'string') {
-    if (event.path.startsWith('/.netlify/functions/api')) {
-      const rest = event.path.slice('/.netlify/functions/api'.length);
-      event.path = rest.startsWith('/api') ? rest : `/api${rest.startsWith('/') ? rest : `/${rest}`}`;
-    } else if (!event.path.startsWith('/api')) {
-      event.path = `/api${event.path.startsWith('/') ? event.path : `/${event.path}`}`;
+function normalizeApiPath(rawPath: string): string {
+  const pathOnly = rawPath.split('?')[0] || '/';
+  let normalized = pathOnly;
+
+  if (normalized.startsWith('/.netlify/functions/api')) {
+    normalized = normalized.slice('/.netlify/functions/api'.length) || '/';
+  }
+
+  if (normalized === '/api' || normalized.startsWith('/api/')) {
+    return normalized;
+  }
+
+  return `/api${normalized.startsWith('/') ? normalized : `/${normalized}`}`;
+}
+
+export const handler = async (event: Record<string, unknown>, context: Record<string, unknown>) => {
+  if (event && typeof event === 'object') {
+    if (typeof event.path === 'string') {
+      event.path = normalizeApiPath(event.path);
+    }
+    if (typeof event.rawPath === 'string') {
+      event.rawPath = normalizeApiPath(event.rawPath);
+    }
+    if (typeof event.rawUrl === 'string') {
+      try {
+        const parsed = new URL(event.rawUrl);
+        parsed.pathname = normalizeApiPath(parsed.pathname);
+        event.rawUrl = parsed.toString();
+      } catch {
+        // leave rawUrl unchanged if unparseable
+      }
     }
   }
-  return serverlessHandler(event, context);
+
+  return serverlessHandler(event as never, context as never);
 };

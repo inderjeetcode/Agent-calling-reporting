@@ -409,6 +409,7 @@ export type ExportReportType =
   | 'lost-leads'
   | 'callback-management'
   | 'recovery-analysis'
+  | 'customer-attribution'
   | 'sla-performance'
   | 'repeat-callers'
   | 'data-quality'

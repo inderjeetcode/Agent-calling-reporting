@@ -95,10 +95,14 @@ test('Central engine: 10 call events / 3 missed / 1 connected reconciles strictl
   assert.equal(alishaRec.rec10, 1); // 7m IS within 10m
   assert.equal(alisha.totalCallEvents, 3);
 
-  // All 7 automated reconciliation checks + daily === hourly must pass
+  // All 9 automated reconciliation checks + daily === hourly must pass
   assert.equal(payload.dailyTotalsMatchHourly, true);
   assert.equal(payload.reconciliationAllPassed, true);
-  assert.equal(payload.reconciliationChecks.length, 7);
+  assert.equal(payload.reconciliationChecks.length, 9);
+  assert.equal(payload.recoverySummary.inboundRecoveredCount, 0);
+  assert.equal(payload.recoverySummary.outboundCallbackRecoveredCount, 1);
+  assert.equal(alishaRec.customersSubsequentlyReceived, 0);
+  assert.equal(alishaRec.customersRecoveredViaCallback, 1);
   assert.equal(payload.dataQualityDiagnostics.length, 9);
 });
 
@@ -158,4 +162,159 @@ test('SHA-256 fingerprint detects identical file content & batch deletion is str
   assert.equal(after.deletedRecords, 2);
   assert.deepEqual(after.batches.map((b) => b.id), ['BATCH-B']);
   assert.deepEqual(after.records.map((r) => r.uid), ['B1']);
+});
+
+test('Separate attribution: Missed Call Agent vs inbound Receiving Agent vs outbound Recovery Agent', () => {
+  const baseDate = '2026-12-22';
+  const records: CallRecord[] = [
+    // Customer A: Missed by Himanshi Saini, later received inbound by Muskan (04:05), then outbound callback by Arjun Singh (04:15)
+    makeRecord({
+      uid: 'SA1',
+      timestampIso: `${baseDate}T04:00:00.000Z`,
+      phoneNormalized: '9300000001',
+      phoneRaw: '9300000001',
+      callType: 'incoming',
+      event: 'Missed Call',
+      status: 'missed',
+      userDetail: 'Himanshi Saini (missed)',
+    }),
+    makeRecord({
+      uid: 'SA2',
+      timestampIso: `${baseDate}T04:05:00.000Z`,
+      phoneNormalized: '9300000001',
+      phoneRaw: '9300000001',
+      callType: 'incoming',
+      event: 'Received',
+      status: 'connected',
+      durationSeconds: 60,
+      userDetail: 'Muskan (received)',
+    }),
+    makeRecord({
+      uid: 'SA3',
+      timestampIso: `${baseDate}T04:15:00.000Z`,
+      phoneNormalized: '9300000001',
+      phoneRaw: '9300000001',
+      callType: 'outgoing',
+      event: 'Outgoing Call',
+      status: 'connected',
+      durationSeconds: 45,
+      userDetail: 'Arjun Singh',
+    }),
+    // Customer B: Missed by Alisha, recovered ONLY by outbound callback from Inderjeet
+    makeRecord({
+      uid: 'SB1',
+      timestampIso: `${baseDate}T05:00:00.000Z`,
+      phoneNormalized: '9300000002',
+      phoneRaw: '9300000002',
+      callType: 'incoming',
+      event: 'Missed Call',
+      status: 'missed',
+      userDetail: 'Alisha (missed)',
+    }),
+    makeRecord({
+      uid: 'SB2',
+      timestampIso: `${baseDate}T05:08:00.000Z`,
+      phoneNormalized: '9300000002',
+      phoneRaw: '9300000002',
+      callType: 'outgoing',
+      event: 'Outgoing Call',
+      status: 'connected',
+      durationSeconds: 120,
+      userDetail: 'Inderjeet',
+    }),
+    // Customer C: Missed with no agent (Unassigned) and never connected -> Lost
+    makeRecord({
+      uid: 'SC1',
+      timestampIso: `${baseDate}T06:00:00.000Z`,
+      phoneNormalized: '9300000003',
+      phoneRaw: '9300000003',
+      callType: 'incoming',
+      event: 'Missed Call',
+      status: 'missed',
+      userDetail: '',
+      agentRaw: '',
+      agentCanonical: null,
+    }),
+  ];
+
+  const payload = buildCentralDashboardPayload(
+    records,
+    [],
+    [],
+    DEFAULT_SETTINGS,
+    { startDate: baseDate, endDate: baseDate },
+    Date.parse('2026-12-25T00:00:00.000Z')
+  );
+
+  // Customer A keeps original Missed Call Agent, separates inbound Receiving Agent and outbound Recovery Agent, and counts once
+  const custA = payload.customerOutcomes.find((c) => c.phoneNormalized === '9300000001')!;
+  assert.equal(custA.missedCallAgent, 'Himanshi Saini');
+  assert.equal(custA.receivingAgent, 'Muskan');
+  assert.equal(custA.recoveryAgent, 'Arjun Singh');
+  assert.equal(custA.overallRecoveryAgent, 'Muskan');
+  assert.equal(custA.recoveryChannel, 'inbound_received');
+  assert.equal(custA.recoverySeconds, 300);
+  assert.equal(custA.status, 'Recovered');
+
+  // Customer B has null Receiving Agent and outbound Recovery Agent = Inderjeet
+  const custB = payload.customerOutcomes.find((c) => c.phoneNormalized === '9300000002')!;
+  assert.equal(custB.missedCallAgent, 'Alisha');
+  assert.equal(custB.receivingAgent, null);
+  assert.equal(custB.recoveryAgent, 'Inderjeet');
+  assert.equal(custB.overallRecoveryAgent, 'Inderjeet');
+  assert.equal(custB.recoveryChannel, 'outbound_callback');
+  assert.equal(custB.recoverySeconds, 480);
+
+  // Customer C remains Unassigned and Lost
+  const custC = payload.customerOutcomes.find((c) => c.phoneNormalized === '9300000003')!;
+  assert.equal(custC.missedCallAgent, 'Unassigned');
+  assert.equal(custC.receivingAgent, null);
+  assert.equal(custC.recoveryAgent, null);
+  assert.equal(custC.recoveryChannel, null);
+  assert.equal(custC.status, 'Lost');
+
+  // Overall recovery summary must not double-count Customer A
+  assert.equal(payload.recoverySummary.actualUniqueMissed, 3);
+  assert.equal(payload.recoverySummary.recoveredUnique, 2);
+  assert.equal(payload.recoverySummary.inboundRecoveredCount, 1);
+  assert.equal(payload.recoverySummary.outboundCallbackRecoveredCount, 1);
+  assert.equal(payload.recoverySummary.lostUnique, 1);
+
+  // Agent-wise metrics separated properly
+  const himanshi = payload.recoveryAgentRows.find((r) => r.agentName === 'Himanshi Saini')!;
+  const muskan = payload.recoveryAgentRows.find((r) => r.agentName === 'Muskan')!;
+  const arjun = payload.recoveryAgentRows.find((r) => r.agentName === 'Arjun Singh')!;
+  const alisha = payload.recoveryAgentRows.find((r) => r.agentName === 'Alisha')!;
+  const inderjeet = payload.recoveryAgentRows.find((r) => r.agentName === 'Inderjeet')!;
+  const unassigned = payload.recoveryAgentRows.find((r) => r.isUnassignedRow)!;
+
+  assert.equal(himanshi.missedCallsHandled, 1);
+  assert.equal(himanshi.missedCustomersOwned, 1);
+  assert.equal(himanshi.recoveredAsMissedOwner, 1);
+  assert.equal(himanshi.lostCustomersOwned, 0);
+
+  assert.equal(muskan.customersSubsequentlyReceived, 1);
+  assert.equal(muskan.customersRecoveredViaCallback, 0);
+  assert.equal(muskan.recoveredAsRecoveryAgent, 1);
+
+  assert.equal(arjun.customersSubsequentlyReceived, 0);
+  assert.equal(arjun.customersRecoveredViaCallback, 1);
+  assert.equal(arjun.recoveredAsRecoveryAgent, 0); // Must NOT double-count unique customer already received by Muskan
+
+  assert.equal(alisha.missedCallsHandled, 1);
+  assert.equal(alisha.recoveredAsMissedOwner, 1);
+  assert.equal(inderjeet.customersRecoveredViaCallback, 1);
+  assert.equal(inderjeet.recoveredAsRecoveryAgent, 1);
+
+  assert.equal(unassigned.missedCallsHandled, 1);
+  assert.equal(unassigned.lostCustomersOwned, 1);
+
+  // Totals & automated reconciliation checks (all 9 pass)
+  assert.equal(payload.recoveryAgentTotal.missedCallsHandled, 3);
+  assert.equal(payload.recoveryAgentTotal.customersSubsequentlyReceived, 1);
+  assert.equal(payload.recoveryAgentTotal.customersRecoveredViaCallback, 2);
+  assert.equal(payload.recoveryAgentTotal.recoveredAsRecoveryAgent, 2);
+  assert.equal(payload.recoveryAgentTotal.lostCustomersOwned, 1);
+  assert.equal(payload.reconciliationChecks.length, 9);
+  assert.equal(payload.reconciliationAllPassed, true);
 });

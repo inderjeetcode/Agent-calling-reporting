@@ -7,6 +7,7 @@ import {
   Filter,
   Info,
   RotateCcw,
+  Search,
 } from 'lucide-react';
 import {
   Bar,
@@ -55,6 +56,8 @@ export default function RecoveryAnalyticsView({
   const [draftStartDate, setDraftStartDate] = useState(filters.startDate ?? '');
   const [draftEndDate, setDraftEndDate] = useState(filters.endDate ?? '');
   const [subTab, setSubTab] = useState<'agents' | 'trends' | 'quality'>('agents');
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [customerStatusFilter, setCustomerStatusFilter] = useState<'ALL' | 'Recovered' | 'Lost'>('ALL');
 
   const handleApply = () => {
     onApplyFilters({
@@ -177,11 +180,10 @@ export default function RecoveryAnalyticsView({
           <div className="text-xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
             {rs.recoveredUnique.toLocaleString()}
           </div>
-          {rs.postPeriodRecoveredCount > 0 && (
-            <div className="text-[10px] text-slate-500 mt-0.5">
-              +{rs.postPeriodRecoveredCount} after period end
-            </div>
-          )}
+          <div className="text-[10px] text-slate-500 mt-0.5">
+            {rs.inboundRecoveredCount} inbound · {rs.outboundCallbackRecoveredCount} callback
+            {rs.postPeriodRecoveredCount > 0 ? ` · +${rs.postPeriodRecoveredCount} post-period` : ''}
+          </div>
         </div>
         <div className="bg-white border border-slate-300 rounded-lg p-3.5">
           <div className="text-[11px] font-semibold text-slate-500 uppercase">Lost Unique</div>
@@ -283,23 +285,33 @@ export default function RecoveryAnalyticsView({
           <section className="bg-white border border-slate-300 rounded-lg overflow-hidden">
             <div className="bg-[#0f2744] px-5 py-2.5 flex items-center justify-between">
               <h3 className="text-xs font-bold uppercase tracking-wide text-white">
-                Agent Recovery Performance (Cumulative Buckets by Recovery Agent)
+                Agent Recovery Performance (Missed vs Inbound Received vs Callback Recovery)
               </h3>
               <span className="text-[11px] text-blue-200">
-                Missed Call Owner vs Connecting Recovery Agent
+                Original Missed Call Agent preserved · Inbound Receiving &amp; Outbound Callback tracked separately
               </span>
             </div>
             <div className="overflow-x-auto max-h-[600px]">
-              <table className="w-full text-xs border-collapse min-w-[1060px]">
+              <table className="w-full text-xs border-collapse min-w-[1280px]">
                 <thead className="bg-slate-100 sticky top-0 z-10 border-b border-slate-300 text-[10px] font-bold uppercase text-slate-700">
                   <tr>
                     <th className="px-4 py-3 text-left border-r border-slate-200 sticky left-0 bg-slate-100">
                       Agent Name
                     </th>
+                    <th className="px-2.5 py-3 text-right border-r border-slate-200">Missed Events</th>
                     <th className="px-2.5 py-3 text-right border-r border-slate-200">Missed Owner</th>
-                    <th className="px-2.5 py-3 text-right border-r border-slate-200">Owner Recovered</th>
+                    <th className="px-2.5 py-3 text-right border-r border-slate-200 text-blue-800">
+                      Received (Inbound)
+                    </th>
                     <th className="px-2.5 py-3 text-right border-r border-slate-200 text-emerald-800">
-                      As Recovery Agent
+                      Recovered (Callback)
+                    </th>
+                    <th className="px-2.5 py-3 text-right border-r border-slate-200 text-emerald-800">
+                      Unique Recovered
+                    </th>
+                    <th className="px-2.5 py-3 text-right border-r border-slate-200">Owner Recovered</th>
+                    <th className="px-2.5 py-3 text-right border-r border-slate-200 text-red-800">
+                      Still Lost
                     </th>
                     <th className="px-2.5 py-3 text-right border-r border-slate-200 text-emerald-800">
                       Avg Time
@@ -324,13 +336,25 @@ export default function RecoveryAnalyticsView({
                         {r.agentName}
                       </td>
                       <td className="px-2.5 py-2 text-right border-r border-slate-100 font-mono tabular-nums text-red-700">
+                        {r.missedCallsHandled}
+                      </td>
+                      <td className="px-2.5 py-2 text-right border-r border-slate-100 font-mono tabular-nums text-red-700">
                         {r.missedCustomersOwned}
+                      </td>
+                      <td className="px-2.5 py-2 text-right border-r border-slate-100 font-mono tabular-nums font-semibold text-blue-700">
+                        {r.customersSubsequentlyReceived}
+                      </td>
+                      <td className="px-2.5 py-2 text-right border-r border-slate-100 font-mono tabular-nums font-semibold text-emerald-700">
+                        {r.customersRecoveredViaCallback}
+                      </td>
+                      <td className="px-2.5 py-2 text-right border-r border-slate-100 font-mono tabular-nums font-bold text-emerald-700">
+                        {r.recoveredAsRecoveryAgent}
                       </td>
                       <td className="px-2.5 py-2 text-right border-r border-slate-100 font-mono tabular-nums text-slate-700">
                         {r.recoveredAsMissedOwner}
                       </td>
-                      <td className="px-2.5 py-2 text-right border-r border-slate-100 font-mono tabular-nums font-bold text-emerald-700">
-                        {r.recoveredAsRecoveryAgent}
+                      <td className="px-2.5 py-2 text-right border-r border-slate-100 font-mono tabular-nums font-semibold text-red-700">
+                        {r.lostCustomersOwned}
                       </td>
                       <td className="px-2.5 py-2 text-right border-r border-slate-100 font-mono tabular-nums text-emerald-700">
                         {formatAvgRecoverySeconds(r.avgRecoverySecondsAsRecoveryAgent)}
@@ -350,13 +374,25 @@ export default function RecoveryAnalyticsView({
                   <tr>
                     <td className="px-4 py-2.5 border-r border-slate-700 sticky left-0 bg-[#0f2744]">TEAM TOTAL</td>
                     <td className="px-2.5 py-2.5 text-right border-r border-slate-700 font-mono text-red-300">
+                      {report.recoveryAgentTotal.missedCallsHandled}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-700 font-mono text-red-300">
                       {report.recoveryAgentTotal.missedCustomersOwned}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-700 font-mono text-blue-300">
+                      {report.recoveryAgentTotal.customersSubsequentlyReceived}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-700 font-mono text-emerald-300">
+                      {report.recoveryAgentTotal.customersRecoveredViaCallback}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-700 font-mono text-emerald-300">
+                      {report.recoveryAgentTotal.recoveredAsRecoveryAgent}
                     </td>
                     <td className="px-2.5 py-2.5 text-right border-r border-slate-700 font-mono">
                       {report.recoveryAgentTotal.recoveredAsMissedOwner}
                     </td>
-                    <td className="px-2.5 py-2.5 text-right border-r border-slate-700 font-mono text-emerald-300">
-                      {report.recoveryAgentTotal.recoveredAsRecoveryAgent}
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-700 font-mono text-red-300">
+                      {report.recoveryAgentTotal.lostCustomersOwned}
                     </td>
                     <td className="px-2.5 py-2.5 text-right border-r border-slate-700 font-mono text-emerald-300">
                       {formatAvgRecoverySeconds(report.recoveryAgentTotal.avgRecoverySecondsAsRecoveryAgent)}
@@ -374,6 +410,170 @@ export default function RecoveryAnalyticsView({
               </table>
             </div>
           </section>
+
+          {/* Customer-Level Missed / Receiving / Callback Recovery Attribution Table */}
+          {(() => {
+            const q = customerSearch.trim().toLowerCase();
+            const filteredCustomers = report.customerOutcomes.filter((c) => {
+              if (customerStatusFilter !== 'ALL' && c.status !== customerStatusFilter) return false;
+              if (!q) return true;
+              return (
+                c.phoneDisplay.toLowerCase().includes(q) ||
+                c.phoneNormalized.includes(q) ||
+                c.missedCallAgent.toLowerCase().includes(q) ||
+                (c.receivingAgent ?? '').toLowerCase().includes(q) ||
+                (c.recoveryAgent ?? '').toLowerCase().includes(q)
+              );
+            });
+            return (
+              <section className="bg-white border border-slate-300 rounded-lg overflow-hidden">
+                <div className="bg-[#0f2744] px-5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold uppercase tracking-wide text-white">
+                      Customer-Level Attribution (Missed Call → Inbound Receiving → Outbound Callback)
+                    </h3>
+                    <p className="text-[11px] text-blue-200 mt-0.5">
+                      Each unique missed customer shown once · Showing {filteredCustomers.length} of {report.customerOutcomes.length}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={customerSearch}
+                        onChange={(e) => setCustomerSearch(e.target.value)}
+                        placeholder="Search phone or agent…"
+                        className="h-7 pl-7 pr-2 text-xs bg-white text-slate-900 border border-slate-300 rounded"
+                      />
+                    </div>
+                    <select
+                      value={customerStatusFilter}
+                      onChange={(e) => setCustomerStatusFilter(e.target.value as 'ALL' | 'Recovered' | 'Lost')}
+                      className="h-7 px-2 text-xs bg-white text-slate-900 border border-slate-300 rounded"
+                    >
+                      <option value="ALL">All Statuses</option>
+                      <option value="Recovered">Recovered</option>
+                      <option value="Lost">Lost</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => triggerExport('customer-attribution', 'xlsx', filters)}
+                      className="inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-medium text-emerald-200 bg-emerald-950/60 border border-emerald-700 rounded hover:bg-emerald-900/60 cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-3 h-3" />
+                      Excel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => triggerExport('customer-attribution', 'csv', filters)}
+                      className="inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-medium text-white bg-slate-800 border border-slate-600 rounded hover:bg-slate-700 cursor-pointer"
+                    >
+                      <Download className="w-3 h-3" />
+                      CSV
+                    </button>
+                  </div>
+                </div>
+                <div className="overflow-x-auto max-h-[520px]">
+                  <table className="w-full text-xs border-collapse min-w-[1260px]">
+                    <thead className="bg-slate-100 sticky top-0 z-10 border-b border-slate-300 text-[10px] font-bold uppercase text-slate-700">
+                      <tr>
+                        <th className="px-3.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap">
+                          Customer Number
+                        </th>
+                        <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap">
+                          First Missed Call Date/Time
+                        </th>
+                        <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap">
+                          Missed Call Agent
+                        </th>
+                        <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap">
+                          Total Missed Events
+                        </th>
+                        <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap text-blue-800">
+                          Receiving Agent
+                        </th>
+                        <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap text-blue-800">
+                          Receiving Call Date/Time
+                        </th>
+                        <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap text-emerald-800">
+                          Recovery Agent
+                        </th>
+                        <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap text-emerald-800">
+                          Recovery Date/Time
+                        </th>
+                        <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap">
+                          Recovery Status
+                        </th>
+                        <th className="px-3.5 py-2.5 text-right whitespace-nowrap">
+                          Recovery Time
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {filteredCustomers.length === 0 ? (
+                        <tr>
+                          <td colSpan={10} className="py-8 text-center text-slate-400">
+                            No missed-call customers match the selected filters.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredCustomers.map((c, idx) => (
+                          <tr
+                            key={`${c.phoneNormalized}-${c.firstMissedIso}`}
+                            className={idx % 2 === 1 ? 'bg-slate-50/70' : 'bg-white'}
+                          >
+                            <td className="px-3.5 py-2 border-r border-slate-100 font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+                              {c.phoneDisplay}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-100 font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                              {c.firstMissedLabel}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-100 font-semibold text-red-700 whitespace-nowrap">
+                              {c.missedCallAgent}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-100 text-right font-mono tabular-nums font-bold text-slate-800">
+                              {c.missedEventsCount}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-100 font-semibold text-blue-700 whitespace-nowrap">
+                              {c.receivingAgent ?? <span className="text-slate-300 font-normal">—</span>}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-100 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                              {c.receivingCallLabel ?? <span className="text-slate-300 font-normal">—</span>}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-100 font-semibold text-emerald-700 whitespace-nowrap">
+                              {c.recoveryAgent ?? <span className="text-slate-300 font-normal">—</span>}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-100 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                              {c.recoveryCallLabel ?? <span className="text-slate-300 font-normal">—</span>}
+                            </td>
+                            <td className="px-3 py-2 border-r border-slate-100 whitespace-nowrap">
+                              <span
+                                className={`text-[11px] font-bold uppercase ${
+                                  c.status === 'Recovered' ? 'text-emerald-700' : 'text-red-700'
+                                }`}
+                              >
+                                {c.status}
+                              </span>
+                            </td>
+                            <td className="px-3.5 py-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap">
+                              {c.recoverySeconds !== null ? (
+                                <span className="text-emerald-700">
+                                  {formatAvgRecoverySeconds(c.recoverySeconds)}
+                                </span>
+                              ) : (
+                                <span className="text-slate-300 font-normal">N/A</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            );
+          })()}
 
           {report.crossAgentPairs.length > 0 && (
             <section className="bg-white border border-slate-300 rounded-lg overflow-hidden">
