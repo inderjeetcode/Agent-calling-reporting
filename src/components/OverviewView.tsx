@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
   Camera,
   Check,
+  CheckCircle2,
   Download,
   FileSpreadsheet,
   Filter,
@@ -12,13 +14,12 @@ import {
   Search,
 } from 'lucide-react';
 import type {
+  AgentReconciliationRow,
+  CentralDashboardPayload,
   FilterParams,
   MissedCallCase,
-  OverviewAgentRow,
-  OverviewReportPayload,
 } from '../../shared/constants.ts';
 import {
-  apiGetOverviewReport,
   triggerOverviewTableExport,
   type OverviewDrilldownParams,
 } from '../lib/api.ts';
@@ -31,31 +32,22 @@ import {
 import OverviewDrilldownDrawer from './OverviewDrilldownDrawer.tsx';
 
 interface OverviewViewProps {
+  report: CentralDashboardPayload | null;
+  loading: boolean;
   filters: FilterParams;
   onApplyFilters: (next: FilterParams) => void;
   onResetFilters: () => void;
   onInspectCase: (item: MissedCallCase) => void;
-  refreshToken: number;
 }
 
-const RECOVERY_COLS: { key: keyof Pick<OverviewAgentRow, 'rec5' | 'rec10' | 'rec15' | 'rec20' | 'rec25' | 'rec30' | 'rec60'>; label: string; minutes: number }[] = [
-  { key: 'rec5', label: 'Recovered Within 5 Min', minutes: 5 },
-  { key: 'rec10', label: 'Recovered Within 10 Min', minutes: 10 },
-  { key: 'rec15', label: 'Recovered Within 15 Min', minutes: 15 },
-  { key: 'rec20', label: 'Recovered Within 20 Min', minutes: 20 },
-  { key: 'rec25', label: 'Recovered Within 25 Min', minutes: 25 },
-  { key: 'rec30', label: 'Recovered Within 30 Min', minutes: 30 },
-  { key: 'rec60', label: 'Recovered Within 60 Min', minutes: 60 },
-];
-
 export default function OverviewView({
+  report,
+  loading,
   filters,
   onApplyFilters,
   onResetFilters,
   onInspectCase,
-  refreshToken,
 }: OverviewViewProps) {
-  // Draft date/time filter inputs applied explicitly with Apply Filter button
   const [draftStartDate, setDraftStartDate] = useState(filters.startDate ?? '');
   const [draftEndDate, setDraftEndDate] = useState(filters.endDate ?? '');
   const [draftStartTime, setDraftStartTime] = useState(filters.startTime ?? '');
@@ -68,45 +60,22 @@ export default function OverviewView({
     setDraftEndTime(filters.endTime ?? '');
   }, [filters.startDate, filters.endDate, filters.startTime, filters.endTime]);
 
-  const [report, setReport] = useState<OverviewReportPayload | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-
-  // Table 1 state
   const [overallMode, setOverallMode] = useState<OverallViewMode>('day');
   const [t1Search, setT1Search] = useState('');
   const [t1SortCol, setT1SortCol] = useState<string>('key');
   const [t1SortDir, setT1SortDir] = useState<'asc' | 'desc'>('asc');
 
-  // Table 2 state
   const [t2Search, setT2Search] = useState('');
-  const [t2SortCol, setT2SortCol] = useState<string>('agentName');
+  const [t2SortCol, setT2SortCol] = useState<string>('default');
   const [t2SortDir, setT2SortDir] = useState<'asc' | 'desc'>('asc');
 
-  // Copy Report as Image state
+  const [showReconciliation, setShowReconciliation] = useState(false);
+
   const [copyState, setCopyState] = useState<'idle' | 'working' | 'copied' | 'fallback' | 'error'>('idle');
   const [copyMessage, setCopyMessage] = useState('');
   const [fallbackPng, setFallbackPng] = useState<{ blob: Blob; fileName: string } | null>(null);
 
-  // Drilldown drawer state
   const [drilldown, setDrilldown] = useState<OverviewDrilldownParams | null>(null);
-
-  const loadReport = useCallback(async () => {
-    setLoading(true);
-    setError('');
-    try {
-      const data = await apiGetOverviewReport(filters);
-      setReport(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load call performance report.');
-    } finally {
-      setLoading(false);
-    }
-  }, [filters]);
-
-  useEffect(() => {
-    loadReport();
-  }, [loadReport, refreshToken]);
 
   const handleApplyFilter = () => {
     onApplyFilters({
@@ -229,16 +198,28 @@ export default function OverviewView({
     const needle = t2Search.trim().toLowerCase();
     const mult = t2SortDir === 'asc' ? 1 : -1;
     const base = !needle
-      ? report.agentRows
-      : report.agentRows.filter(
+      ? report.agentReconciliationRows
+      : report.agentReconciliationRows.filter(
           (a) =>
             a.agentName.toLowerCase().includes(needle) ||
             a.extension.toLowerCase().includes(needle)
         );
+    if (t2SortCol === 'default') return base;
     return [...base].sort((a, b) => {
+      // Keep Unassigned row pinned to bottom when sorting
+      if (a.isUnassignedRow !== b.isUnassignedRow) return a.isUnassignedRow ? 1 : -1;
       if (t2SortCol === 'agentName') return a.agentName.localeCompare(b.agentName) * mult;
-      const key = t2SortCol as keyof Omit<OverviewAgentRow, 'agentName' | 'extension'>;
-      return ((a[key] ?? 0) - (b[key] ?? 0)) * mult;
+      const key = t2SortCol as keyof Pick<
+        AgentReconciliationRow,
+        | 'totalCallEvents'
+        | 'totalUniqueCustomers'
+        | 'eventWiseMissedCalls'
+        | 'actualUniqueMissedCustomers'
+        | 'recoveredUniqueCustomers'
+        | 'lostUniqueCustomers'
+        | 'avgRecoverySeconds'
+      >;
+      return ((a[key] ?? -1) - (b[key] ?? -1)) * mult;
     });
   }, [report, t2Search, t2SortCol, t2SortDir]);
 
@@ -287,7 +268,7 @@ export default function OverviewView({
 
   return (
     <div className="space-y-5 bg-white">
-      {/* 1. HEADER & SUPPORTING FILTERS */}
+      {/* 1. HEADER & FILTERS */}
       <div className="border border-slate-200 rounded-lg bg-white overflow-hidden">
         <div className="bg-[#0f2744] px-5 py-4 flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -309,11 +290,7 @@ export default function OverviewView({
             onClick={handleCopyReportImage}
             className="inline-flex items-center gap-2 h-9 px-4 text-xs font-bold uppercase tracking-wide text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md shadow-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
-            {copyState === 'copied' ? (
-              <Check className="w-4 h-4" />
-            ) : (
-              <Camera className="w-4 h-4" />
-            )}
+            {copyState === 'copied' ? <Check className="w-4 h-4" /> : <Camera className="w-4 h-4" />}
             {copyState === 'working'
               ? 'Generating PNG…'
               : copyState === 'copied'
@@ -322,7 +299,6 @@ export default function OverviewView({
           </button>
         </div>
 
-        {/* Date / Time Filters + Apply & Reset */}
         <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-end gap-3">
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">Start Date</label>
@@ -333,7 +309,6 @@ export default function OverviewView({
               className="h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
-
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">End Date</label>
             <input
@@ -343,7 +318,6 @@ export default function OverviewView({
               className="h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
-
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">Start Time</label>
             <input
@@ -353,7 +327,6 @@ export default function OverviewView({
               className="h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
-
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">End Time</label>
             <input
@@ -372,7 +345,6 @@ export default function OverviewView({
             <Filter className="w-3.5 h-3.5" />
             Apply Filter
           </button>
-
           <button
             type="button"
             onClick={handleReset}
@@ -412,28 +384,97 @@ export default function OverviewView({
         )}
       </div>
 
-      {error && (
-        <div className="p-4 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
-          {error}
-        </div>
-      )}
-
       {loading && !report ? (
         <div className="space-y-4">
+          <div className="h-44 bg-slate-100 border border-slate-200 rounded-lg animate-pulse" />
           <div className="h-56 bg-slate-100 border border-slate-200 rounded-lg animate-pulse" />
           <div className="h-96 bg-slate-100 border border-slate-200 rounded-lg animate-pulse" />
         </div>
       ) : (
         report && (
           <>
-            {/* 2. FIRST TABLE — OVERALL CALL PERFORMANCE */}
+            {/* 2. EVENT-WISE VS ACTUAL UNIQUE COMPARISON TABLE */}
+            <section className="border border-slate-300 rounded-lg bg-white overflow-hidden">
+              <div className="bg-[#0f2744] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+                <h3 className="text-sm font-bold tracking-wide text-white uppercase">
+                  Event-Wise vs Actual Unique Comparison
+                </h3>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => triggerOverviewTableExport('comparison', 'csv', filters)}
+                    className="inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-medium text-white bg-slate-800 border border-slate-600 rounded hover:bg-slate-700 cursor-pointer"
+                  >
+                    <Download className="w-3 h-3" />
+                    CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerOverviewTableExport('comparison', 'xlsx', filters)}
+                    className="inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-medium text-emerald-200 bg-emerald-950/60 border border-emerald-700 rounded hover:bg-emerald-900/60 cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3 h-3" />
+                    Excel
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs border-collapse min-w-[680px]">
+                  <thead className="bg-slate-100 border-b border-slate-300">
+                    <tr className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                      <th className="px-4 py-3 text-left border-r border-slate-200">Metric</th>
+                      <th className="px-4 py-3 text-right border-r border-slate-200">Event-Wise</th>
+                      <th className="px-4 py-3 text-right border-r border-slate-200">Actual Unique</th>
+                      <th className="px-4 py-3 text-left">Calculation Rule</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {report.comparisonRows.map((row, idx) => {
+                      const valColor =
+                        row.metric === 'Missed Calls' || row.metric === 'Lost'
+                          ? 'text-red-700'
+                          : row.metric === 'Recovered'
+                          ? 'text-emerald-700'
+                          : 'text-slate-800';
+                      return (
+                        <tr key={row.metric} className={idx % 2 === 1 ? 'bg-slate-50/70' : 'bg-white'}>
+                          <td className="px-4 py-2.5 border-r border-slate-100 font-bold text-slate-900 whitespace-nowrap">
+                            {row.metric}
+                          </td>
+                          <td className={`px-4 py-2.5 border-r border-slate-100 text-right font-mono tabular-nums font-bold ${valColor}`}>
+                            {row.eventWise.toLocaleString()}
+                          </td>
+                          <td className={`px-4 py-2.5 border-r border-slate-100 text-right font-mono tabular-nums font-bold ${valColor}`}>
+                            {row.actualUnique.toLocaleString()}
+                          </td>
+                          <td className="px-4 py-2.5 text-slate-600 text-[11px]">{row.note}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {report.recoverySummary.pendingWithinWindow > 0 && (
+                <div className="px-4 py-2 bg-slate-50 border-t border-slate-200 text-[11px] text-slate-600">
+                  Lost Unique ({report.recoverySummary.lostUnique.toLocaleString()}) includes{' '}
+                  <span className="font-mono font-semibold text-slate-800">
+                    {report.recoverySummary.pendingWithinWindow.toLocaleString()}
+                  </span>{' '}
+                  customer(s) still within the {report.recoveryWindowHours}h recovery window.{' '}
+                  <span className="font-semibold text-slate-800">
+                    Recovered Unique ({report.recoverySummary.recoveredUnique}) + Lost Unique ({report.recoverySummary.lostUnique}) = Actual Unique Missed ({report.recoverySummary.actualUniqueMissed}).
+                  </span>
+                </div>
+              )}
+            </section>
+
+            {/* 3. OVERALL CALL PERFORMANCE (DAY / HOUR SWITCH) */}
             <section className="border border-slate-300 rounded-lg bg-white overflow-hidden">
               <div className="bg-[#0f2744] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
                 <h3 className="text-sm font-bold tracking-wide text-white uppercase">
                   Overall Call Performance
                 </h3>
-
-                {/* Switch control: OVERALL DAY / OVERALL HOUR */}
                 <div className="inline-flex items-center p-0.5 bg-slate-800 rounded-md border border-slate-700">
                   <button
                     type="button"
@@ -471,8 +512,12 @@ export default function OverviewView({
                     className="w-full h-8 pl-8 pr-3 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
-
                 <div className="flex items-center gap-2">
+                  <span className={`text-[11px] font-medium mr-1 ${report.dailyTotalsMatchHourly ? 'text-emerald-700' : 'text-red-700'}`}>
+                    {report.dailyTotalsMatchHourly
+                      ? 'Daily = Hourly Reconciled'
+                      : 'Daily ≠ Hourly Mismatch'}
+                  </span>
                   <button
                     type="button"
                     onClick={() =>
@@ -504,7 +549,7 @@ export default function OverviewView({
                 </div>
               </div>
 
-              <div className="overflow-x-auto max-h-[540px] overflow-y-auto">
+              <div className="overflow-x-auto max-h-[480px] overflow-y-auto">
                 <table className="w-full text-xs border-collapse min-w-[700px]">
                   <thead className="bg-slate-100 sticky top-0 z-10 border-b border-slate-300">
                     <tr className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
@@ -545,7 +590,6 @@ export default function OverviewView({
                       </th>
                     </tr>
                   </thead>
-
                   <tbody className="divide-y divide-slate-200">
                     {sortedTable1Rows.length === 0 ? (
                       <tr>
@@ -560,11 +604,8 @@ export default function OverviewView({
                             {row.kind === 'hour' ? (
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setDrilldown({ scope: 'hour_calls', hour: row.hourIndex })
-                                }
+                                onClick={() => setDrilldown({ scope: 'hour_calls', hour: row.hourIndex })}
                                 className="font-mono text-blue-700 hover:underline cursor-pointer"
-                                title="Inspect all incoming call records in this hour"
                               >
                                 {row.label}
                               </button>
@@ -572,23 +613,9 @@ export default function OverviewView({
                               row.label
                             )}
                           </td>
-
                           <td className="px-4 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums text-slate-700 font-medium">
-                            {row.kind === 'hour' && row.incoming > 0 ? (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setDrilldown({ scope: 'hour_calls', hour: row.hourIndex })
-                                }
-                                className="hover:underline cursor-pointer"
-                              >
-                                {row.incoming.toLocaleString()}
-                              </button>
-                            ) : (
-                              row.incoming.toLocaleString()
-                            )}
+                            {row.incoming.toLocaleString()}
                           </td>
-
                           <td className="px-4 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums font-bold">
                             {row.missed > 0 ? (
                               <button
@@ -606,7 +633,6 @@ export default function OverviewView({
                               <span className="text-slate-400 font-normal">0</span>
                             )}
                           </td>
-
                           <td
                             className={`px-4 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums font-semibold ${
                               row.pct === null
@@ -618,20 +644,11 @@ export default function OverviewView({
                           >
                             {row.pct === null ? 'N/A' : `${row.pct.toFixed(1)}%`}
                           </td>
-
                           <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold">
                             {row.avgSeconds !== null ? (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  row.kind === 'hour'
-                                    ? setDrilldown({ scope: 'hour_recovered', hour: row.hourIndex })
-                                    : setDrilldown({ scope: 'day_recovered', dateKey: row.id })
-                                }
-                                className="text-emerald-700 hover:underline cursor-pointer"
-                              >
+                              <span className="text-emerald-700">
                                 {formatAvgRecoverySeconds(row.avgSeconds)}
-                              </button>
+                              </span>
                             ) : (
                               <span className="text-slate-400 font-normal">N/A</span>
                             )}
@@ -640,7 +657,6 @@ export default function OverviewView({
                       ))
                     )}
                   </tbody>
-
                   <tfoot className="border-t-2 border-slate-400 bg-slate-200/80 font-extrabold">
                     <tr>
                       <td className="px-4 py-3 text-left text-[#0f2744] border-r border-slate-300 whitespace-nowrap">
@@ -649,36 +665,16 @@ export default function OverviewView({
                       <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-900 border-r border-slate-300">
                         {report.overallTotal.totalIncomingCalls.toLocaleString()}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums border-r border-slate-300">
-                        {report.overallTotal.totalMissedCalls > 0 ? (
-                          <button
-                            type="button"
-                            onClick={() => setDrilldown({ scope: 'total_missed' })}
-                            className="text-red-800 hover:underline cursor-pointer"
-                          >
-                            {report.overallTotal.totalMissedCalls.toLocaleString()}
-                          </button>
-                        ) : (
-                          <span className="text-slate-700">0</span>
-                        )}
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-red-800 border-r border-slate-300">
+                        {report.overallTotal.totalMissedCalls.toLocaleString()}
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums text-red-800 border-r border-slate-300">
                         {report.overallTotal.missedPercentage === null
                           ? 'N/A'
                           : `${report.overallTotal.missedPercentage.toFixed(1)}%`}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums">
-                        {report.overallTotal.avgRecoverySeconds !== null ? (
-                          <button
-                            type="button"
-                            onClick={() => setDrilldown({ scope: 'total_recovered' })}
-                            className="text-emerald-800 hover:underline cursor-pointer"
-                          >
-                            {formatAvgRecoverySeconds(report.overallTotal.avgRecoverySeconds)}
-                          </button>
-                        ) : (
-                          <span className="text-slate-600">N/A</span>
-                        )}
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-emerald-800">
+                        {formatAvgRecoverySeconds(report.overallTotal.avgRecoverySeconds)}
                       </td>
                     </tr>
                   </tfoot>
@@ -686,16 +682,65 @@ export default function OverviewView({
               </div>
             </section>
 
-            {/* 3. SECOND TABLE — AGENT-WISE PERFORMANCE (FIXED 21 AGENTS) */}
+            {/* 4. AGENT-WISE EXACT RECONCILIATION (21 Fixed Agents + Unassigned + TEAM TOTAL) */}
             <section className="border border-slate-300 rounded-lg bg-white overflow-hidden">
               <div className="bg-[#0f2744] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
                 <h3 className="text-sm font-bold tracking-wide text-white uppercase">
-                  Agent-Wise Performance
+                  Agent-Wise Reconciliation
                 </h3>
-                <span className="text-[11px] font-semibold text-blue-200 uppercase tracking-wider">
-                  Fixed 21 Agents · Mutually Exclusive Recovery Buckets
-                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowReconciliation((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider cursor-pointer ${
+                    report.reconciliationAllPassed ? 'text-emerald-300' : 'text-red-300'
+                  }`}
+                >
+                  {report.reconciliationAllPassed ? (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                  )}
+                  {report.reconciliationAllPassed
+                    ? 'All 7 Reconciliation Checks Passed'
+                    : 'Reconciliation Mismatch Detected — Click to Inspect'}
+                </button>
               </div>
+
+              {showReconciliation && (
+                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 space-y-2">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {report.reconciliationChecks.map((chk) => (
+                      <div
+                        key={chk.id}
+                        className={`p-2.5 rounded border text-[11px] flex items-start justify-between gap-3 ${
+                          chk.passed
+                            ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                            : 'bg-red-50 border-red-200 text-red-900'
+                        }`}
+                      >
+                        <div>
+                          <div className="font-semibold">{chk.label}</div>
+                          <div className="text-[10px] opacity-80 mt-0.5">{chk.detail}</div>
+                        </div>
+                        <div className="font-mono tabular-nums text-right shrink-0">
+                          <div className="font-bold">
+                            {chk.actual} / {chk.expected}
+                          </div>
+                          <div className="text-[10px]">
+                            {chk.passed ? 'Δ 0' : `Δ ${chk.delta > 0 ? `+${chk.delta}` : chk.delta}`}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  {report.nonRosterAgentNames.length > 0 && (
+                    <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-3 py-2">
+                      <strong>Non-roster labels grouped under Unassigned:</strong>{' '}
+                      {report.nonRosterAgentNames.map((n) => `${n.name} (${n.count})`).join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <div className="relative w-full sm:w-64">
@@ -708,7 +753,6 @@ export default function OverviewView({
                     className="w-full h-8 pl-8 pr-3 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
-
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -730,7 +774,7 @@ export default function OverviewView({
               </div>
 
               <div className="overflow-x-auto max-h-[680px] overflow-y-auto">
-                <table className="w-full text-xs border-collapse min-w-[1060px]">
+                <table className="w-full text-xs border-collapse min-w-[1040px]">
                   <thead className="bg-slate-100 sticky top-0 z-10 border-b border-slate-300">
                     <tr className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
                       <th
@@ -741,40 +785,60 @@ export default function OverviewView({
                         {renderSortIcon(t2SortCol, 'agentName', t2SortDir)}
                       </th>
                       <th
-                        onClick={() => toggleT2Sort('totalCalls')}
+                        onClick={() => toggleT2Sort('totalCallEvents')}
                         className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap"
                       >
-                        Total Calls
-                        {renderSortIcon(t2SortCol, 'totalCalls', t2SortDir)}
+                        Total Call Events
+                        {renderSortIcon(t2SortCol, 'totalCallEvents', t2SortDir)}
                       </th>
                       <th
-                        onClick={() => toggleT2Sort('totalMissedCalls')}
+                        onClick={() => toggleT2Sort('totalUniqueCustomers')}
+                        className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap"
+                      >
+                        Total Unique Customers
+                        {renderSortIcon(t2SortCol, 'totalUniqueCustomers', t2SortDir)}
+                      </th>
+                      <th
+                        onClick={() => toggleT2Sort('eventWiseMissedCalls')}
                         className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap text-red-800"
                       >
-                        Total Missed Calls
-                        {renderSortIcon(t2SortCol, 'totalMissedCalls', t2SortDir)}
+                        Event-wise Missed Calls
+                        {renderSortIcon(t2SortCol, 'eventWiseMissedCalls', t2SortDir)}
                       </th>
-                      {RECOVERY_COLS.map((col) => (
-                        <th
-                          key={col.key}
-                          onClick={() => toggleT2Sort(col.key)}
-                          className="px-2.5 py-3 text-right border-r last:border-r-0 border-slate-200 cursor-pointer select-none whitespace-nowrap text-emerald-800"
-                        >
-                          <div className="leading-tight">
-                            <span>Recovered Within</span>
-                            <br />
-                            <span>{col.minutes} Min</span>
-                            {renderSortIcon(t2SortCol, col.key, t2SortDir)}
-                          </div>
-                        </th>
-                      ))}
+                      <th
+                        onClick={() => toggleT2Sort('actualUniqueMissedCustomers')}
+                        className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap text-red-800"
+                      >
+                        Actual Unique Missed Customers
+                        {renderSortIcon(t2SortCol, 'actualUniqueMissedCustomers', t2SortDir)}
+                      </th>
+                      <th
+                        onClick={() => toggleT2Sort('recoveredUniqueCustomers')}
+                        className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap text-emerald-800"
+                      >
+                        Recovered Unique Customers
+                        {renderSortIcon(t2SortCol, 'recoveredUniqueCustomers', t2SortDir)}
+                      </th>
+                      <th
+                        onClick={() => toggleT2Sort('lostUniqueCustomers')}
+                        className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap text-red-800"
+                      >
+                        Lost Unique Customers
+                        {renderSortIcon(t2SortCol, 'lostUniqueCustomers', t2SortDir)}
+                      </th>
+                      <th
+                        onClick={() => toggleT2Sort('avgRecoverySeconds')}
+                        className="px-3 py-3 text-right cursor-pointer select-none whitespace-nowrap text-emerald-800"
+                      >
+                        Recovery Time
+                        {renderSortIcon(t2SortCol, 'avgRecoverySeconds', t2SortDir)}
+                      </th>
                     </tr>
                   </thead>
-
                   <tbody className="divide-y divide-slate-200">
                     {sortedAgents.length === 0 ? (
                       <tr>
-                        <td colSpan={10} className="px-4 py-8 text-center text-slate-500">
+                        <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
                           No agents match your search filter.
                         </td>
                       </tr>
@@ -782,9 +846,19 @@ export default function OverviewView({
                       sortedAgents.map((agent, idx) => (
                         <tr
                           key={agent.agentName}
-                          className={`${idx % 2 === 1 ? 'bg-slate-50/70' : 'bg-white'} hover:bg-blue-50/40 transition-colors`}
+                          className={`${
+                            agent.isUnassignedRow
+                              ? 'bg-orange-50/70'
+                              : idx % 2 === 1
+                              ? 'bg-slate-50/70'
+                              : 'bg-white'
+                          } hover:bg-blue-50/40 transition-colors`}
                         >
-                          <td className="px-4 py-2.5 border-r border-slate-200 whitespace-nowrap font-semibold text-slate-900 sticky left-0 bg-inherit">
+                          <td
+                            className={`px-4 py-2.5 border-r border-slate-200 whitespace-nowrap font-semibold sticky left-0 bg-inherit ${
+                              agent.isUnassignedRow ? 'text-orange-900 font-bold' : 'text-slate-900'
+                            }`}
+                          >
                             {agent.agentName}
                             {agent.extension ? (
                               <span className="ml-1.5 text-[10px] font-normal text-slate-400">
@@ -792,81 +866,99 @@ export default function OverviewView({
                               </span>
                             ) : null}
                           </td>
-
                           <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums text-slate-700 font-medium">
-                            {agent.totalCalls.toLocaleString()}
+                            {agent.totalCallEvents.toLocaleString()}
                           </td>
-
+                          <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums text-slate-700 font-medium">
+                            {agent.totalUniqueCustomers.toLocaleString()}
+                          </td>
                           <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums font-bold">
-                            {agent.totalMissedCalls > 0 ? (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setDrilldown({
-                                    scope: 'agent_missed',
-                                    agentName: agent.agentName,
-                                  })
-                                }
-                                className="text-red-700 hover:underline cursor-pointer"
-                              >
-                                {agent.totalMissedCalls.toLocaleString()}
-                              </button>
+                            {agent.eventWiseMissedCalls > 0 ? (
+                              agent.isUnassignedRow ? (
+                                <span className="text-red-700">
+                                  {agent.eventWiseMissedCalls.toLocaleString()}
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDrilldown({ scope: 'agent_missed', agentName: agent.agentName })
+                                  }
+                                  className="text-red-700 hover:underline cursor-pointer"
+                                >
+                                  {agent.eventWiseMissedCalls.toLocaleString()}
+                                </button>
+                              )
                             ) : (
                               <span className="text-slate-300 font-normal">0</span>
                             )}
                           </td>
-
-                          {RECOVERY_COLS.map((col) => {
-                            const val = agent[col.key];
-                            return (
-                              <td
-                                key={col.key}
-                                className="px-2.5 py-2.5 text-right border-r last:border-r-0 border-slate-100 font-mono tabular-nums font-semibold"
-                              >
-                                {val > 0 ? (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setDrilldown({
-                                        scope: 'agent_recovered_bucket',
-                                        agentName: agent.agentName,
-                                        bucketMinutes: col.minutes,
-                                      })
-                                    }
-                                    className="text-emerald-700 hover:underline cursor-pointer"
-                                  >
-                                    {val}
-                                  </button>
-                                ) : (
-                                  <span className="text-slate-300 font-normal">0</span>
-                                )}
-                              </td>
-                            );
-                          })}
+                          <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums font-bold">
+                            {agent.actualUniqueMissedCustomers > 0 ? (
+                              <span className="text-red-700">
+                                {agent.actualUniqueMissedCustomers.toLocaleString()}
+                              </span>
+                            ) : (
+                              <span className="text-slate-300 font-normal">0</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums font-bold">
+                            {agent.recoveredUniqueCustomers > 0 ? (
+                              <span className="text-emerald-700">
+                                {agent.recoveredUniqueCustomers.toLocaleString()}
+                              </span>
+                            ) : (
+                              <span className="text-slate-300 font-normal">0</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums font-bold">
+                            {agent.lostUniqueCustomers > 0 ? (
+                              <span className="text-red-700">
+                                {agent.lostUniqueCustomers.toLocaleString()}
+                              </span>
+                            ) : (
+                              <span className="text-slate-300 font-normal">0</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums font-semibold">
+                            {agent.avgRecoverySeconds !== null ? (
+                              <span className="text-emerald-700">
+                                {formatAvgRecoverySeconds(agent.avgRecoverySeconds)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-300 font-normal">N/A</span>
+                            )}
+                          </td>
                         </tr>
                       ))
                     )}
                   </tbody>
-
                   <tfoot className="border-t-2 border-slate-400 bg-[#0f2744] text-white font-extrabold">
                     <tr>
                       <td className="px-4 py-3 text-left border-r border-slate-700 whitespace-nowrap sticky left-0 bg-[#0f2744]">
                         TEAM TOTAL
                       </td>
                       <td className="px-3 py-3 text-right font-mono tabular-nums border-r border-slate-700">
-                        {report.teamTotal.totalCalls.toLocaleString()}
+                        {report.agentReconciliationTotal.totalCallEvents.toLocaleString()}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono tabular-nums border-r border-slate-700">
+                        {report.agentReconciliationTotal.totalUniqueCustomers.toLocaleString()}
                       </td>
                       <td className="px-3 py-3 text-right font-mono tabular-nums text-red-300 border-r border-slate-700">
-                        {report.teamTotal.totalMissedCalls.toLocaleString()}
+                        {report.agentReconciliationTotal.eventWiseMissedCalls.toLocaleString()}
                       </td>
-                      {RECOVERY_COLS.map((col) => (
-                        <td
-                          key={col.key}
-                          className="px-2.5 py-3 text-right font-mono tabular-nums text-emerald-300 border-r last:border-r-0 border-slate-700"
-                        >
-                          {report.teamTotal[col.key].toLocaleString()}
-                        </td>
-                      ))}
+                      <td className="px-3 py-3 text-right font-mono tabular-nums text-red-300 border-r border-slate-700">
+                        {report.agentReconciliationTotal.actualUniqueMissedCustomers.toLocaleString()}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono tabular-nums text-emerald-300 border-r border-slate-700">
+                        {report.agentReconciliationTotal.recoveredUniqueCustomers.toLocaleString()}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono tabular-nums text-red-300 border-r border-slate-700">
+                        {report.agentReconciliationTotal.lostUniqueCustomers.toLocaleString()}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono tabular-nums text-emerald-300">
+                        {formatAvgRecoverySeconds(report.agentReconciliationTotal.avgRecoverySeconds)}
+                      </td>
                     </tr>
                   </tfoot>
                 </table>

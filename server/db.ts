@@ -19,6 +19,7 @@ interface StoreData {
   leadOverrides: LeadOverride[];
   leadAuditLog: LeadAuditEntry[];
   agentMappings: AgentMapping[];
+  adminPasswordHash?: string | null;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -75,42 +76,88 @@ export async function checkDatabaseHealth(): Promise<{ mode: 'postgres' | 'local
   return { mode: 'local', ok: true, latencyMs: Date.now() - started };
 }
 
+let pgInitPromise: Promise<void> | null = null;
+
 async function ensurePostgresSchema(): Promise<void> {
   if (pgInitialized) return;
-  const migrationUrl = (process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '').trim();
-  const useSeparatePool =
-    Boolean(process.env.DATABASE_URL_UNPOOLED && process.env.DATABASE_URL_UNPOOLED.trim()) &&
-    migrationUrl !== (process.env.DATABASE_URL || '').trim();
+  if (pgInitPromise) return pgInitPromise;
 
-  const pool = useSeparatePool
-    ? new Pool({
-        connectionString: migrationUrl,
-        max: 2,
-        idleTimeoutMillis: 10000,
-        connectionTimeoutMillis: 10000,
-      })
-    : getPool();
+  pgInitPromise = (async () => {
+    const migrationUrl = (process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '').trim();
+    const useSeparatePool =
+      Boolean(process.env.DATABASE_URL_UNPOOLED && process.env.DATABASE_URL_UNPOOLED.trim()) &&
+      migrationUrl !== (process.env.DATABASE_URL || '').trim();
 
-  try {
-    const migrationPath = path.resolve(process.cwd(), 'server/migrations/001_initial_schema.sql');
-    const sql = fs.readFileSync(migrationPath, 'utf-8');
-    await pool.query(sql);
+    const pool = useSeparatePool
+      ? new Pool({
+          connectionString: migrationUrl,
+          max: 2,
+          idleTimeoutMillis: 10000,
+          connectionTimeoutMillis: 10000,
+        })
+      : getPool();
 
-    for (let i = 0; i < APPROVED_AGENTS.length; i++) {
-      const name = APPROVED_AGENTS[i];
-      await pool.query(
-        `INSERT INTO agents (agent_name, department, is_active, sort_order)
-         VALUES ($1, $2, TRUE, $3)
-         ON CONFLICT (agent_name) DO NOTHING`,
-        [name, inferDefaultDepartment(name), i + 1]
+    try {
+      const migration001 = path.resolve(process.cwd(), 'server/migrations/001_initial_schema.sql');
+      if (fs.existsSync(migration001)) {
+        await pool.query(fs.readFileSync(migration001, 'utf-8'));
+      }
+
+      // Run strictly additive 002 DDL on the SAME runtime pool used by queries
+      // so tables/columns are guaranteed to exist where queries execute.
+      const runtimePool = getPool();
+      await runtimePool.query(
+        `ALTER TABLE import_batches
+           ADD COLUMN IF NOT EXISTS file_fingerprint TEXT,
+           ADD COLUMN IF NOT EXISTS valid_records INTEGER NOT NULL DEFAULT 0,
+           ADD COLUMN IF NOT EXISTS rejected_records INTEGER NOT NULL DEFAULT 0,
+           ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
       );
+      await runtimePool.query(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_import_batches_file_fingerprint
+           ON import_batches (file_fingerprint)
+           WHERE file_fingerprint IS NOT NULL`
+      );
+      await runtimePool.query(
+        `CREATE INDEX IF NOT EXISTS idx_import_batches_imported_at
+           ON import_batches (imported_at DESC)`
+      );
+      await runtimePool.query(
+        `CREATE INDEX IF NOT EXISTS idx_call_records_batch_id
+           ON call_records (import_batch_id)`
+      );
+      await runtimePool.query(
+        `CREATE TABLE IF NOT EXISTS app_admin_config (
+           id INTEGER PRIMARY KEY CHECK (id = 1),
+           password_hash TEXT,
+           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+         )`
+      );
+      await runtimePool.query(
+        `INSERT INTO app_admin_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING`
+      );
+
+      for (let i = 0; i < APPROVED_AGENTS.length; i++) {
+        const name = APPROVED_AGENTS[i];
+        await runtimePool.query(
+          `INSERT INTO agents (agent_name, department, is_active, sort_order)
+           VALUES ($1, $2, TRUE, $3)
+           ON CONFLICT (agent_name) DO NOTHING`,
+          [name, inferDefaultDepartment(name), i + 1]
+        );
+      }
+      pgInitialized = true;
+    } catch (err) {
+      pgInitPromise = null;
+      throw err;
+    } finally {
+      if (useSeparatePool) {
+        await pool.end();
+      }
     }
-    pgInitialized = true;
-  } finally {
-    if (useSeparatePool) {
-      await pool.end();
-    }
-  }
+  })();
+
+  return pgInitPromise;
 }
 
 export function inferDefaultDepartment(agentName: string): string {
@@ -143,6 +190,7 @@ function loadLocalStore(): StoreData {
         leadOverrides: Array.isArray(parsed.leadOverrides) ? parsed.leadOverrides : [],
         leadAuditLog: Array.isArray(parsed.leadAuditLog) ? parsed.leadAuditLog : [],
         agentMappings: Array.isArray(parsed.agentMappings) ? parsed.agentMappings : [],
+        adminPasswordHash: typeof parsed.adminPasswordHash === 'string' ? parsed.adminPasswordHash : null,
       };
       return memoryStore;
     }
@@ -156,6 +204,7 @@ function loadLocalStore(): StoreData {
     leadOverrides: [],
     leadAuditLog: [],
     agentMappings: [],
+    adminPasswordHash: null,
   };
   return memoryStore;
 }
@@ -244,10 +293,14 @@ export async function getAllDataSnapshot(): Promise<StoreData> {
       fileType: b.file_type,
       format: b.format,
       totalRows: Number(b.total_records),
+      validRows: Number(b.valid_records ?? b.successful_records ?? 0),
       importedRows: Number(b.successful_records),
       duplicateRows: Number(b.duplicate_records),
       invalidRows: Number(b.invalid_records ?? 0),
+      rejectedRows: Number(b.rejected_records ?? b.invalid_records ?? 0),
       failedRows: Number(b.failed_records),
+      status: b.import_status ?? 'completed',
+      fileFingerprint: b.file_fingerprint ? String(b.file_fingerprint) : null,
       unmappedAgents: Array.isArray(b.unmapped_agents_json) ? b.unmapped_agents_json : [],
       columnMapping:
         b.column_mapping_json && typeof b.column_mapping_json === 'object' ? b.column_mapping_json : {},
@@ -306,16 +359,19 @@ export async function insertCallRecordsIdempotent(
 
       await client.query(
         `INSERT INTO import_batches
-          (id, file_name, file_type, format, total_records, successful_records, duplicate_records, invalid_records, failed_records, import_status, unmapped_agents_json, column_mapping_json, notes, imported_at)
-         VALUES ($1,$2,$3,$4,$5,0,0,$6,$7,'processing',$8::jsonb,$9::jsonb,$10,$11)`,
+          (id, file_name, file_type, format, total_records, valid_records, successful_records, duplicate_records, invalid_records, rejected_records, failed_records, import_status, file_fingerprint, unmapped_agents_json, column_mapping_json, notes, imported_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,0,0,$7,$8,$9,'processing',$10,$11::jsonb,$12::jsonb,$13,$14,NOW())`,
         [
           batch.id,
           batch.fileName,
           batch.fileType,
           batch.format,
           batch.totalRows,
+          batch.validRows ?? records.length,
           batch.invalidRows,
+          batch.rejectedRows ?? batch.invalidRows,
           batch.failedRows,
+          batch.fileFingerprint ?? null,
           JSON.stringify(batch.unmappedAgents),
           JSON.stringify(batch.columnMapping),
           batch.notes,
@@ -366,7 +422,12 @@ export async function insertCallRecordsIdempotent(
       }
 
       await client.query(
-        `UPDATE import_batches SET successful_records = $2, duplicate_records = $3, import_status = 'completed' WHERE id = $1`,
+        `UPDATE import_batches
+         SET successful_records = $2,
+             duplicate_records = $3,
+             import_status = 'completed',
+             updated_at = NOW()
+         WHERE id = $1`,
         [batch.id, imported, batch.duplicateRows + duplicates]
       );
       await client.query('COMMIT');
@@ -608,3 +669,244 @@ export async function clearAllData(): Promise<void> {
   store.agentMappings = [];
   persistLocalStore(store);
 }
+
+export async function findBatchByFingerprint(fingerprint: string): Promise<ImportBatch | null> {
+  if (!fingerprint) return null;
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const res = await pool.query(
+      'SELECT * FROM import_batches WHERE file_fingerprint = $1 LIMIT 1',
+      [fingerprint]
+    );
+    if (res.rows.length === 0) return null;
+    const b = res.rows[0];
+    return {
+      id: String(b.id),
+      fileName: String(b.file_name),
+      fileType: b.file_type,
+      format: b.format,
+      totalRows: Number(b.total_records),
+      validRows: Number(b.valid_records ?? b.successful_records ?? 0),
+      importedRows: Number(b.successful_records),
+      duplicateRows: Number(b.duplicate_records),
+      invalidRows: Number(b.invalid_records ?? 0),
+      rejectedRows: Number(b.rejected_records ?? b.invalid_records ?? 0),
+      failedRows: Number(b.failed_records),
+      status: b.import_status ?? 'completed',
+      fileFingerprint: b.file_fingerprint ? String(b.file_fingerprint) : null,
+      unmappedAgents: Array.isArray(b.unmapped_agents_json) ? b.unmapped_agents_json : [],
+      columnMapping:
+        b.column_mapping_json && typeof b.column_mapping_json === 'object' ? b.column_mapping_json : {},
+      notes: String(b.notes ?? ''),
+      createdAt: new Date(b.imported_at).toISOString(),
+    };
+  }
+
+  const store = loadLocalStore();
+  return store.importBatches.find((b) => b.fileFingerprint === fingerprint) ?? null;
+}
+
+export async function getImportBatchesPaginated(
+  page: number = 1,
+  pageSize: number = 25
+): Promise<{ items: ImportBatch[]; total: number; page: number; pageSize: number; totalPages: number }> {
+  const safePage = Math.max(1, Math.floor(page));
+  const safeSize = Math.max(1, Math.min(100, Math.floor(pageSize)));
+  const offset = (safePage - 1) * safeSize;
+
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const [countRes, rowsRes] = await Promise.all([
+      pool.query('SELECT COUNT(*)::int AS cnt FROM import_batches'),
+      pool.query(
+        `SELECT ib.*,
+                COALESCE(cr.cnt, 0)::int AS linked_record_count
+         FROM import_batches ib
+         LEFT JOIN (
+           SELECT import_batch_id, COUNT(*) AS cnt
+           FROM call_records
+           WHERE import_batch_id IS NOT NULL
+           GROUP BY import_batch_id
+         ) cr ON cr.import_batch_id = ib.id
+         ORDER BY ib.imported_at DESC
+         LIMIT $1 OFFSET $2`,
+        [safeSize, offset]
+      ),
+    ]);
+
+    const total = Number(countRes.rows[0]?.cnt ?? 0);
+    const items: ImportBatch[] = rowsRes.rows.map((b) => ({
+      id: String(b.id),
+      fileName: String(b.file_name),
+      fileType: b.file_type,
+      format: b.format,
+      totalRows: Number(b.total_records),
+      validRows: Number(b.valid_records ?? b.successful_records ?? 0),
+      importedRows: Number(b.successful_records),
+      duplicateRows: Number(b.duplicate_records),
+      invalidRows: Number(b.invalid_records ?? 0),
+      rejectedRows: Number(b.rejected_records ?? b.invalid_records ?? 0),
+      failedRows: Number(b.failed_records),
+      status: b.import_status ?? 'completed',
+      fileFingerprint: b.file_fingerprint ? String(b.file_fingerprint) : null,
+      linkedRecordCount: Number(b.linked_record_count ?? 0),
+      unmappedAgents: Array.isArray(b.unmapped_agents_json) ? b.unmapped_agents_json : [],
+      columnMapping:
+        b.column_mapping_json && typeof b.column_mapping_json === 'object' ? b.column_mapping_json : {},
+      notes: String(b.notes ?? ''),
+      createdAt: new Date(b.imported_at).toISOString(),
+    }));
+
+    return {
+      items,
+      total,
+      page: safePage,
+      pageSize: safeSize,
+      totalPages: Math.max(1, Math.ceil(total / safeSize)),
+    };
+  }
+
+  const store = loadLocalStore();
+  const countByBatch = new Map<string, number>();
+  for (const r of store.callRecords) {
+    if (r.importBatchId) {
+      countByBatch.set(r.importBatchId, (countByBatch.get(r.importBatchId) ?? 0) + 1);
+    }
+  }
+  const total = store.importBatches.length;
+  const items = store.importBatches.slice(offset, offset + safeSize).map((b) => ({
+    ...b,
+    status: b.status ?? 'completed',
+    linkedRecordCount: countByBatch.get(b.id) ?? 0,
+  }));
+  return {
+    items,
+    total,
+    page: safePage,
+    pageSize: safeSize,
+    totalPages: Math.max(1, Math.ceil(total / safeSize)),
+  };
+}
+
+export async function deleteImportBatch(
+  batchId: string
+): Promise<{ deleted: boolean; fileName: string | null; deletedRecords: number }> {
+  const trimmed = batchId.trim();
+  if (!trimmed) return { deleted: false, fileName: null, deletedRecords: 0 };
+
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const existing = await client.query(
+        'SELECT id, file_name FROM import_batches WHERE id = $1 LIMIT 1',
+        [trimmed]
+      );
+      if (existing.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return { deleted: false, fileName: null, deletedRecords: 0 };
+      }
+      const fileName = String(existing.rows[0].file_name);
+
+      // Transactional delete strictly scoped to this batch ID
+      const delRecords = await client.query(
+        'DELETE FROM call_records WHERE import_batch_id = $1',
+        [trimmed]
+      );
+      await client.query('DELETE FROM import_batches WHERE id = $1', [trimmed]);
+      await client.query(
+        `INSERT INTO audit_logs
+          (id, action_type, record_id, phone_normalized, previous_value, new_value, updated_by, created_at)
+         VALUES ($1,$2,$3,'',$4,'deleted',$5,NOW())`,
+        [
+          `AUD-DEL-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          'BATCH_DELETED',
+          trimmed,
+          `${fileName} (${delRecords.rowCount ?? 0} call records)`,
+          'Admin',
+        ]
+      );
+      await client.query('COMMIT');
+      return { deleted: true, fileName, deletedRecords: delRecords.rowCount ?? 0 };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const store = loadLocalStore();
+  const batchIdx = store.importBatches.findIndex((b) => b.id === trimmed);
+  if (batchIdx < 0) return { deleted: false, fileName: null, deletedRecords: 0 };
+  const fileName = store.importBatches[batchIdx].fileName;
+  const before = store.callRecords.length;
+  store.callRecords = store.callRecords.filter((r) => r.importBatchId !== trimmed);
+  const deletedRecords = before - store.callRecords.length;
+  store.importBatches.splice(batchIdx, 1);
+  store.leadAuditLog.unshift({
+    id: `AUD-DEL-${Date.now()}`,
+    caseKey: trimmed,
+    phoneNormalized: '',
+    action: 'BATCH_DELETED',
+    previousStatus: `${fileName} (${deletedRecords} records)`,
+    newStatus: 'deleted',
+    previousNotes: null,
+    newNotes: null,
+    updatedBy: 'Admin',
+    createdAt: new Date().toISOString(),
+  });
+  persistLocalStore(store);
+  return { deleted: true, fileName, deletedRecords };
+}
+
+export async function getAdminPasswordHash(): Promise<string | null> {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const res = await pool.query('SELECT password_hash FROM app_admin_config WHERE id = 1');
+    const hash = res.rows[0]?.password_hash;
+    return typeof hash === 'string' && hash.trim() ? hash.trim() : null;
+  }
+  const store = loadLocalStore();
+  return store.adminPasswordHash ?? null;
+}
+
+export async function setAdminPasswordHash(hash: string): Promise<void> {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    await pool.query(
+      `INSERT INTO app_admin_config (id, password_hash, updated_at)
+       VALUES (1, $1, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         password_hash = EXCLUDED.password_hash,
+         updated_at = NOW()`,
+      [hash]
+    );
+    return;
+  }
+  const store = loadLocalStore();
+  store.adminPasswordHash = hash;
+  persistLocalStore(store);
+}
+
+// Local helper exported strictly for automated batch-deletion isolation tests
+export function deleteImportBatchFromMemory(
+  batches: ImportBatch[],
+  records: CallRecord[],
+  batchId: string
+): { batches: ImportBatch[]; records: CallRecord[]; deletedRecords: number } {
+  const nextBatches = batches.filter((b) => b.id !== batchId);
+  const nextRecords = records.filter((r) => r.importBatchId !== batchId);
+  return {
+    batches: nextBatches,
+    records: nextRecords,
+    deletedRecords: records.length - nextRecords.length,
+  };
+}
+

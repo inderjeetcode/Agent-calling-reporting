@@ -1,8 +1,11 @@
 // server.ts
 import dotenv from "dotenv";
-import crypto2 from "node:crypto";
 import fs2 from "node:fs";
 import path2 from "node:path";
+import express2 from "express";
+
+// server/app.ts
+import crypto2 from "node:crypto";
 import express from "express";
 import rateLimit from "express-rate-limit";
 import helmet from "helmet";
@@ -73,541 +76,6 @@ var FOLLOW_UP_STATUSES = [
   "Escalated",
   "Closed"
 ];
-
-// server/db.ts
-import fs from "node:fs";
-import path from "node:path";
-import { Pool } from "pg";
-var DEFAULT_SETTINGS = {
-  slaThresholdMinutes: 5,
-  observationWindowHours: 24,
-  minSampleForRanking: 5,
-  defaultDateRange: "last30",
-  timezone: "Asia/Kolkata",
-  retentionDays: 730,
-  departments: [...DEFAULT_DEPARTMENTS],
-  scoreWeights: {
-    recoveryRate: 40,
-    slaCompliance: 30,
-    fastRecovery: 20,
-    lowLostRate: 10
-  },
-  updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-};
-var DATA_DIR = path.resolve(process.cwd(), "data");
-var STORE_PATH = path.resolve(DATA_DIR, "pulseline-store.json");
-var pgPool = null;
-var pgInitialized = false;
-var memoryStore = null;
-function isPostgresConfigured() {
-  return Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim().length > 0);
-}
-function getPool() {
-  if (!pgPool) {
-    pgPool = new Pool({
-      connectionString: process.env.DATABASE_URL,
-      max: 12,
-      idleTimeoutMillis: 3e4,
-      connectionTimeoutMillis: 1e4
-    });
-  }
-  return pgPool;
-}
-async function checkDatabaseHealth() {
-  const started = Date.now();
-  if (isPostgresConfigured()) {
-    try {
-      const pool = getPool();
-      await pool.query("SELECT 1");
-      return { mode: "postgres", ok: true, latencyMs: Date.now() - started };
-    } catch {
-      return { mode: "postgres", ok: false, latencyMs: Date.now() - started };
-    }
-  }
-  return { mode: "local", ok: true, latencyMs: Date.now() - started };
-}
-async function ensurePostgresSchema() {
-  if (pgInitialized) return;
-  const migrationUrl = (process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || "").trim();
-  const useSeparatePool = Boolean(process.env.DATABASE_URL_UNPOOLED && process.env.DATABASE_URL_UNPOOLED.trim()) && migrationUrl !== (process.env.DATABASE_URL || "").trim();
-  const pool = useSeparatePool ? new Pool({
-    connectionString: migrationUrl,
-    max: 2,
-    idleTimeoutMillis: 1e4,
-    connectionTimeoutMillis: 1e4
-  }) : getPool();
-  try {
-    const migrationPath = path.resolve(process.cwd(), "server/migrations/001_initial_schema.sql");
-    const sql = fs.readFileSync(migrationPath, "utf-8");
-    await pool.query(sql);
-    for (let i = 0; i < APPROVED_AGENTS.length; i++) {
-      const name = APPROVED_AGENTS[i];
-      await pool.query(
-        `INSERT INTO agents (agent_name, department, is_active, sort_order)
-         VALUES ($1, $2, TRUE, $3)
-         ON CONFLICT (agent_name) DO NOTHING`,
-        [name, inferDefaultDepartment(name), i + 1]
-      );
-    }
-    pgInitialized = true;
-  } finally {
-    if (useSeparatePool) {
-      await pool.end();
-    }
-  }
-}
-function inferDefaultDepartment(agentName) {
-  const lower = agentName.toLowerCase();
-  if (lower.includes("night")) return "Night Shift";
-  if (lower.includes("emergency")) return "Emergency";
-  if (lower.includes("ipd")) return "IPD";
-  if (lower.includes("hyderabad")) return "Hyderabad";
-  if (lower.includes("gk landline") || lower.includes("patient care")) return "Reception";
-  return "OPD";
-}
-function loadLocalStore() {
-  if (memoryStore) return memoryStore;
-  try {
-    if (fs.existsSync(STORE_PATH)) {
-      const raw = fs.readFileSync(STORE_PATH, "utf-8");
-      const parsed = JSON.parse(raw);
-      memoryStore = {
-        settings: {
-          ...DEFAULT_SETTINGS,
-          ...parsed.settings ?? {},
-          scoreWeights: {
-            ...DEFAULT_SETTINGS.scoreWeights,
-            ...parsed.settings?.scoreWeights ?? {}
-          }
-        },
-        callRecords: Array.isArray(parsed.callRecords) ? parsed.callRecords : [],
-        importBatches: Array.isArray(parsed.importBatches) ? parsed.importBatches : [],
-        leadOverrides: Array.isArray(parsed.leadOverrides) ? parsed.leadOverrides : [],
-        leadAuditLog: Array.isArray(parsed.leadAuditLog) ? parsed.leadAuditLog : [],
-        agentMappings: Array.isArray(parsed.agentMappings) ? parsed.agentMappings : []
-      };
-      return memoryStore;
-    }
-  } catch (err) {
-    console.error("Failed to read local store, initializing clean store:", err);
-  }
-  memoryStore = {
-    settings: { ...DEFAULT_SETTINGS },
-    callRecords: [],
-    importBatches: [],
-    leadOverrides: [],
-    leadAuditLog: [],
-    agentMappings: []
-  };
-  return memoryStore;
-}
-function persistLocalStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmpPath = `${STORE_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(store), "utf-8");
-  fs.renameSync(tmpPath, STORE_PATH);
-}
-async function getAllDataSnapshot() {
-  if (isPostgresConfigured()) {
-    await ensurePostgresSchema();
-    const pool = getPool();
-    const [settingsRes, agentsRes, recordsRes, batchesRes, notesRes, auditRes, mappingsRes] = await Promise.all([
-      pool.query("SELECT * FROM settings WHERE id = 1"),
-      pool.query("SELECT id, agent_name FROM agents"),
-      pool.query("SELECT * FROM call_records ORDER BY timestamp DESC"),
-      pool.query("SELECT * FROM import_batches ORDER BY imported_at DESC"),
-      pool.query("SELECT DISTINCT ON (case_key) case_key, follow_up_status, note, updated_by, created_at FROM lead_notes ORDER BY case_key, created_at DESC"),
-      pool.query("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 500"),
-      pool.query("SELECT aa.raw_agent_name, a.agent_name, aa.created_at FROM agent_aliases aa JOIN agents a ON a.id = aa.agent_id ORDER BY aa.created_at DESC")
-    ]);
-    const agentById = /* @__PURE__ */ new Map();
-    for (const a of agentsRes.rows) {
-      agentById.set(Number(a.id), String(a.agent_name));
-    }
-    const s = settingsRes.rows[0];
-    const settings = s ? {
-      slaThresholdMinutes: Number(s.sla_threshold_minutes),
-      observationWindowHours: Number(s.observation_window_hours),
-      minSampleForRanking: Number(s.min_sample_for_ranking),
-      defaultDateRange: String(s.default_date_range ?? "last30"),
-      timezone: String(s.timezone ?? "Asia/Kolkata"),
-      retentionDays: Number(s.retention_days ?? 730),
-      departments: Array.isArray(s.departments_json) ? s.departments_json : [...DEFAULT_DEPARTMENTS],
-      scoreWeights: s.score_weights_json && typeof s.score_weights_json === "object" ? { ...DEFAULT_SETTINGS.scoreWeights, ...s.score_weights_json } : { ...DEFAULT_SETTINGS.scoreWeights },
-      updatedAt: new Date(s.updated_at).toISOString()
-    } : { ...DEFAULT_SETTINGS };
-    const callRecords = recordsRes.rows.map((r) => {
-      const canonical = r.agent_id ? agentById.get(Number(r.agent_id)) ?? null : null;
-      return {
-        uid: String(r.uid),
-        importBatchId: r.import_batch_id ? String(r.import_batch_id) : null,
-        event: String(r.event),
-        callType: String(r.call_type),
-        status: String(r.status),
-        phoneRaw: String(r.phone_number),
-        phoneNormalized: String(r.normalized_phone_number),
-        contactName: String(r.contact_name ?? ""),
-        country: String(r.country ?? "India"),
-        state: String(r.state ?? ""),
-        durationSeconds: Number(r.duration_seconds ?? 0),
-        billableSeconds: Number(r.billable_seconds ?? 0),
-        pulseCount: Number(r.pulse_count ?? 0),
-        timestampIso: new Date(r.timestamp).toISOString(),
-        userDetail: String(r.user_detail ?? ""),
-        agentRaw: String(r.agent_name_raw ?? ""),
-        agentCanonical: canonical,
-        isUnmappedAgent: !canonical && Boolean(String(r.agent_name_raw ?? "").trim()),
-        department: String(r.department ?? "General"),
-        logSource: String(r.log_source ?? "MyOperator"),
-        note: String(r.any_note ?? ""),
-        sourceKind: r.source_kind === "missed_call_detail" ? "missed_call_detail" : "call_record",
-        leadOwnerRaw: String(r.lead_owner_raw ?? ""),
-        connectedDateIso: r.connected_date_iso ? new Date(r.connected_date_iso).toISOString() : null,
-        connectedStatusRaw: String(r.connected_status_raw ?? ""),
-        connectedByRaw: String(r.connected_by_raw ?? ""),
-        createdAt: new Date(r.created_at).toISOString()
-      };
-    });
-    const importBatches = batchesRes.rows.map((b) => ({
-      id: String(b.id),
-      fileName: String(b.file_name),
-      fileType: b.file_type,
-      format: b.format,
-      totalRows: Number(b.total_records),
-      importedRows: Number(b.successful_records),
-      duplicateRows: Number(b.duplicate_records),
-      invalidRows: Number(b.invalid_records ?? 0),
-      failedRows: Number(b.failed_records),
-      unmappedAgents: Array.isArray(b.unmapped_agents_json) ? b.unmapped_agents_json : [],
-      columnMapping: b.column_mapping_json && typeof b.column_mapping_json === "object" ? b.column_mapping_json : {},
-      notes: String(b.notes ?? ""),
-      createdAt: new Date(b.imported_at).toISOString()
-    }));
-    const leadOverrides = notesRes.rows.map((o) => ({
-      caseKey: String(o.case_key),
-      followUpStatus: o.follow_up_status,
-      notes: String(o.note ?? ""),
-      updatedBy: String(o.updated_by ?? "MIS Operator"),
-      updatedAt: new Date(o.created_at).toISOString()
-    }));
-    const leadAuditLog = auditRes.rows.map((a) => ({
-      id: String(a.id),
-      caseKey: String(a.record_id),
-      phoneNormalized: String(a.phone_normalized ?? ""),
-      action: String(a.action_type),
-      previousStatus: a.previous_value ? String(a.previous_value) : null,
-      newStatus: a.new_value ? String(a.new_value) : null,
-      previousNotes: null,
-      newNotes: null,
-      updatedBy: String(a.updated_by ?? "MIS Operator"),
-      createdAt: new Date(a.created_at).toISOString()
-    }));
-    const agentMappings = mappingsRes.rows.map((m) => ({
-      rawName: String(m.raw_agent_name),
-      canonicalAgent: String(m.agent_name),
-      createdAt: new Date(m.created_at).toISOString()
-    }));
-    return { settings, callRecords, importBatches, leadOverrides, leadAuditLog, agentMappings };
-  }
-  return loadLocalStore();
-}
-async function insertCallRecordsIdempotent(batch, records) {
-  if (isPostgresConfigured()) {
-    await ensurePostgresSchema();
-    const pool = getPool();
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      const agentsRes = await client.query("SELECT id, agent_name FROM agents");
-      const agentIdMap = /* @__PURE__ */ new Map();
-      for (const a of agentsRes.rows) {
-        agentIdMap.set(String(a.agent_name).toLowerCase(), Number(a.id));
-      }
-      await client.query(
-        `INSERT INTO import_batches
-          (id, file_name, file_type, format, total_records, successful_records, duplicate_records, invalid_records, failed_records, import_status, unmapped_agents_json, column_mapping_json, notes, imported_at)
-         VALUES ($1,$2,$3,$4,$5,0,0,$6,$7,'processing',$8::jsonb,$9::jsonb,$10,$11)`,
-        [
-          batch.id,
-          batch.fileName,
-          batch.fileType,
-          batch.format,
-          batch.totalRows,
-          batch.invalidRows,
-          batch.failedRows,
-          JSON.stringify(batch.unmappedAgents),
-          JSON.stringify(batch.columnMapping),
-          batch.notes,
-          batch.createdAt
-        ]
-      );
-      let imported2 = 0;
-      let duplicates2 = 0;
-      for (const r of records) {
-        const agentId = r.agentCanonical ? agentIdMap.get(r.agentCanonical.toLowerCase()) ?? null : null;
-        const res = await client.query(
-          `INSERT INTO call_records
-            (uid, event, call_type, status, phone_number, normalized_phone_number, contact_name, country, state, agent_id, agent_name_raw, user_detail, department, duration_seconds, billable_seconds, pulse_count, timestamp, log_source, any_note, source_kind, lead_owner_raw, connected_date_iso, connected_status_raw, connected_by_raw, import_batch_id, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
-           ON CONFLICT (uid) DO NOTHING`,
-          [
-            r.uid,
-            r.event,
-            r.callType,
-            r.status,
-            r.phoneRaw,
-            r.phoneNormalized,
-            r.contactName,
-            r.country,
-            r.state,
-            agentId,
-            r.agentRaw,
-            r.userDetail,
-            r.department,
-            r.durationSeconds,
-            r.billableSeconds ?? r.durationSeconds,
-            r.pulseCount ?? (r.durationSeconds > 0 ? Math.ceil(r.durationSeconds / 60) : 0),
-            r.timestampIso,
-            r.logSource,
-            r.note,
-            r.sourceKind,
-            r.leadOwnerRaw,
-            r.connectedDateIso,
-            r.connectedStatusRaw,
-            r.connectedByRaw,
-            r.importBatchId,
-            r.createdAt
-          ]
-        );
-        if ((res.rowCount ?? 0) > 0) imported2++;
-        else duplicates2++;
-      }
-      await client.query(
-        `UPDATE import_batches SET successful_records = $2, duplicate_records = $3, import_status = 'completed' WHERE id = $1`,
-        [batch.id, imported2, batch.duplicateRows + duplicates2]
-      );
-      await client.query("COMMIT");
-      return { imported: imported2, duplicates: duplicates2 };
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
-  const store = loadLocalStore();
-  const existingUids = new Set(store.callRecords.map((r) => r.uid));
-  let imported = 0;
-  let duplicates = 0;
-  for (const r of records) {
-    if (existingUids.has(r.uid)) {
-      duplicates++;
-      continue;
-    }
-    existingUids.add(r.uid);
-    store.callRecords.push({
-      ...r,
-      billableSeconds: r.billableSeconds ?? r.durationSeconds,
-      pulseCount: r.pulseCount ?? (r.durationSeconds > 0 ? Math.ceil(r.durationSeconds / 60) : 0)
-    });
-    imported++;
-  }
-  store.importBatches.unshift({
-    ...batch,
-    importedRows: imported,
-    duplicateRows: batch.duplicateRows + duplicates
-  });
-  persistLocalStore(store);
-  return { imported, duplicates };
-}
-async function updateSettings(partial) {
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  if (isPostgresConfigured()) {
-    await ensurePostgresSchema();
-    const pool = getPool();
-    const current = (await getAllDataSnapshot()).settings;
-    const next = {
-      slaThresholdMinutes: partial.slaThresholdMinutes ?? current.slaThresholdMinutes,
-      observationWindowHours: partial.observationWindowHours ?? current.observationWindowHours,
-      minSampleForRanking: partial.minSampleForRanking ?? current.minSampleForRanking,
-      defaultDateRange: partial.defaultDateRange ?? current.defaultDateRange,
-      timezone: "Asia/Kolkata",
-      retentionDays: partial.retentionDays ?? current.retentionDays,
-      departments: partial.departments ?? current.departments,
-      scoreWeights: partial.scoreWeights ?? current.scoreWeights,
-      updatedAt: now
-    };
-    await pool.query(
-      `UPDATE settings
-       SET sla_threshold_minutes = $1,
-           observation_window_hours = $2,
-           min_sample_for_ranking = $3,
-           default_date_range = $4,
-           timezone = $5,
-           retention_days = $6,
-           departments_json = $7::jsonb,
-           score_weights_json = $8::jsonb,
-           updated_at = $9
-       WHERE id = 1`,
-      [
-        next.slaThresholdMinutes,
-        next.observationWindowHours,
-        next.minSampleForRanking,
-        next.defaultDateRange,
-        next.timezone,
-        next.retentionDays,
-        JSON.stringify(next.departments),
-        JSON.stringify(next.scoreWeights),
-        next.updatedAt
-      ]
-    );
-    return next;
-  }
-  const store = loadLocalStore();
-  store.settings = {
-    slaThresholdMinutes: partial.slaThresholdMinutes ?? store.settings.slaThresholdMinutes,
-    observationWindowHours: partial.observationWindowHours ?? store.settings.observationWindowHours,
-    minSampleForRanking: partial.minSampleForRanking ?? store.settings.minSampleForRanking,
-    defaultDateRange: partial.defaultDateRange ?? store.settings.defaultDateRange,
-    timezone: "Asia/Kolkata",
-    retentionDays: partial.retentionDays ?? store.settings.retentionDays,
-    departments: partial.departments ?? store.settings.departments,
-    scoreWeights: partial.scoreWeights ?? store.settings.scoreWeights,
-    updatedAt: now
-  };
-  persistLocalStore(store);
-  return store.settings;
-}
-async function saveLeadOverrideWithAudit(override, auditEntry) {
-  if (isPostgresConfigured()) {
-    await ensurePostgresSchema();
-    const pool = getPool();
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      await client.query(
-        `INSERT INTO lead_notes (id, case_key, follow_up_status, note, updated_by, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6)`,
-        [
-          `NOTE-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          override.caseKey,
-          override.followUpStatus,
-          override.notes,
-          override.updatedBy,
-          override.updatedAt
-        ]
-      );
-      await client.query(
-        `INSERT INTO audit_logs
-          (id, action_type, record_id, phone_normalized, previous_value, new_value, updated_by, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [
-          auditEntry.id,
-          auditEntry.action,
-          auditEntry.caseKey,
-          auditEntry.phoneNormalized,
-          `${auditEntry.previousStatus ?? ""} | ${auditEntry.previousNotes ?? ""}`.trim(),
-          `${auditEntry.newStatus ?? ""} | ${auditEntry.newNotes ?? ""}`.trim(),
-          auditEntry.updatedBy,
-          auditEntry.createdAt
-        ]
-      );
-      await client.query("COMMIT");
-      return { override, audit: auditEntry };
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
-  const store = loadLocalStore();
-  const idx = store.leadOverrides.findIndex((o) => o.caseKey === override.caseKey);
-  if (idx >= 0) store.leadOverrides[idx] = override;
-  else store.leadOverrides.push(override);
-  store.leadAuditLog.unshift(auditEntry);
-  if (store.leadAuditLog.length > 500) {
-    store.leadAuditLog = store.leadAuditLog.slice(0, 500);
-  }
-  persistLocalStore(store);
-  return { override, audit: auditEntry };
-}
-async function saveAgentMapping(rawName, canonicalAgent) {
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const trimmed = rawName.trim();
-  const lower = trimmed.toLowerCase();
-  if (isPostgresConfigured()) {
-    await ensurePostgresSchema();
-    const pool = getPool();
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      const agentRes = await client.query(
-        "SELECT id FROM agents WHERE LOWER(agent_name) = $1 LIMIT 1",
-        [canonicalAgent.toLowerCase()]
-      );
-      if (agentRes.rows.length === 0) throw new Error("Approved agent not found.");
-      const agentId = Number(agentRes.rows[0].id);
-      await client.query(
-        `INSERT INTO agent_aliases (agent_id, raw_agent_name, created_at)
-         VALUES ($1,$2,$3)
-         ON CONFLICT (raw_agent_name) DO UPDATE SET
-           agent_id = EXCLUDED.agent_id,
-           created_at = EXCLUDED.created_at`,
-        [agentId, trimmed, now]
-      );
-      await client.query(
-        `UPDATE call_records
-         SET agent_id = $2
-         WHERE LOWER(TRIM(agent_name_raw)) = $1 OR LOWER(TRIM(lead_owner_raw)) = $1`,
-        [lower, agentId]
-      );
-      await client.query("COMMIT");
-      return;
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
-  const store = loadLocalStore();
-  const idx = store.agentMappings.findIndex((m) => m.rawName.toLowerCase() === lower);
-  if (idx >= 0) {
-    store.agentMappings[idx] = { rawName: trimmed, canonicalAgent, createdAt: now };
-  } else {
-    store.agentMappings.unshift({ rawName: trimmed, canonicalAgent, createdAt: now });
-  }
-  for (const r of store.callRecords) {
-    if (r.agentRaw.trim().toLowerCase() === lower || r.leadOwnerRaw.trim().toLowerCase() === lower) {
-      r.agentCanonical = canonicalAgent;
-      r.isUnmappedAgent = false;
-    }
-  }
-  persistLocalStore(store);
-}
-async function clearAllData() {
-  if (isPostgresConfigured()) {
-    await ensurePostgresSchema();
-    const pool = getPool();
-    await pool.query(
-      "TRUNCATE missed_call_events, callback_attempts, missed_call_cases, call_records, import_batches, lead_notes, audit_logs, agent_aliases RESTART IDENTITY CASCADE"
-    );
-    return;
-  }
-  const store = loadLocalStore();
-  store.callRecords = [];
-  store.importBatches = [];
-  store.leadOverrides = [];
-  store.leadAuditLog = [];
-  store.agentMappings = [];
-  persistLocalStore(store);
-}
-
-// server/importParser.ts
-import crypto from "node:crypto";
-import Papa from "papaparse";
-import * as XLSX from "xlsx";
 
 // server/recoveryEngine.ts
 var IST_OFFSET_MS = 5.5 * 60 * 60 * 1e3;
@@ -2921,7 +2389,1497 @@ function buildOverviewDrilldownPayload(allRecords, overrides, mappings, settings
   }
 }
 
+// server/centralEngine.ts
+var APPROVED_SET = new Set(APPROVED_AGENTS);
+var UNASSIGNED_LABEL = "Unassigned";
+var CUMULATIVE_MINUTES = [5, 10, 15, 20, 25, 30, 60];
+function canonicalSlot(leg) {
+  if (leg.isApprovedRoster && APPROVED_SET.has(leg.displayName)) {
+    return leg.displayName;
+  }
+  return UNASSIGNED_LABEL;
+}
+function pctOrNull(num, denom) {
+  if (denom <= 0 || !Number.isFinite(num) || !Number.isFinite(denom)) return null;
+  return Number((num / denom * 100).toFixed(1));
+}
+function avgOrNull(values) {
+  if (values.length === 0) return null;
+  const sum = values.reduce((acc, v) => acc + v, 0);
+  return Math.round(sum / values.length);
+}
+function formatPeriodLabel(filters, records) {
+  if (filters.startDate && filters.endDate) {
+    if (filters.startDate === filters.endDate) return filters.startDate;
+    return `${filters.startDate} to ${filters.endDate}`;
+  }
+  if (filters.startDate) return `From ${filters.startDate}`;
+  if (filters.endDate) return `Until ${filters.endDate}`;
+  if (records.length === 0) return "All Time";
+  const dates = records.map((r) => toIstParts(r.timestampIso).date).filter(Boolean).sort();
+  if (dates.length === 0) return "All Time";
+  return dates[0] === dates[dates.length - 1] ? dates[0] : `${dates[0]} to ${dates[dates.length - 1]}`;
+}
+function isValidPhone(normalized) {
+  return normalized.length >= 7 && normalized.length <= 15 && /^\d+$/.test(normalized);
+}
+function buildActivePeriodEndMs(filters, periodRecords) {
+  if (filters.endDate) {
+    const endTime = filters.endTime && /^\d{2}:\d{2}$/.test(filters.endTime) ? filters.endTime : "23:59";
+    const parsed = Date.parse(`${filters.endDate}T${endTime}:59.999+05:30`);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  let maxMs = 0;
+  for (const r of periodRecords) {
+    const ms = Date.parse(r.timestampIso);
+    if (Number.isFinite(ms) && ms > maxMs) maxMs = ms;
+  }
+  return maxMs > 0 ? maxMs : Date.now();
+}
+function buildCentralDashboardPayload(allRecords, importBatches, agentMappings, settings, filters, nowMs = Date.now(), overrideRecoveryWindowHours) {
+  const recoveryWindowHours = Math.max(
+    1,
+    Math.min(720, overrideRecoveryWindowHours ?? settings.observationWindowHours ?? 24)
+  );
+  const recoveryWindowMs = recoveryWindowHours * 36e5;
+  const dateOnlyFilters = {
+    startDate: filters.startDate,
+    endDate: filters.endDate,
+    startTime: filters.startTime,
+    endTime: filters.endTime,
+    department: filters.department,
+    phone: filters.phone
+  };
+  const periodRecords = filterRecords(allRecords, dateOnlyFilters);
+  const periodEndMs = buildActivePeriodEndMs(dateOnlyFilters, periodRecords);
+  const nonRosterMap = /* @__PURE__ */ new Map();
+  const extensionByAgent = /* @__PURE__ */ new Map();
+  const periodLegs = [];
+  for (const r of periodRecords) {
+    const tsMs = Date.parse(r.timestampIso);
+    if (!Number.isFinite(tsMs)) continue;
+    const parts = toIstParts(r.timestampIso);
+    const phone = normalizePhone(r.phoneNormalized || r.phoneRaw);
+    const legs = expandRecordToLegs(r, agentMappings);
+    for (const leg of legs) {
+      const slot = canonicalSlot(leg);
+      if (leg.extension && slot !== UNASSIGNED_LABEL && !extensionByAgent.has(slot)) {
+        extensionByAgent.set(slot, leg.extension);
+      }
+      if (slot === UNASSIGNED_LABEL && leg.displayName && leg.displayName !== UNASSIGNED_LABEL) {
+        nonRosterMap.set(leg.displayName, (nonRosterMap.get(leg.displayName) ?? 0) + 1);
+      }
+      periodLegs.push({
+        leg,
+        slot,
+        tsMs,
+        phone,
+        dateKey: parts.date,
+        dateLabel: parts.displayDate,
+        hourIndex: parts.hour,
+        displayTime: parts.displayTime
+      });
+    }
+  }
+  periodLegs.sort((a, b) => a.tsMs - b.tsMs || a.leg.legIndex - b.leg.legIndex);
+  const connectedByPhone = /* @__PURE__ */ new Map();
+  for (const r of allRecords) {
+    const phone = normalizePhone(r.phoneNormalized || r.phoneRaw);
+    if (!phone) continue;
+    const tsMs = Date.parse(r.timestampIso);
+    if (!Number.isFinite(tsMs)) continue;
+    const legs = expandRecordToLegs(r, agentMappings);
+    const connectedLeg = legs.find(
+      (l) => l.outcome === "received" || l.outcome === "connected"
+    );
+    if (connectedLeg || !legs.length && isConnectedEvent(r)) {
+      const slot = connectedLeg ? canonicalSlot(connectedLeg) : UNASSIGNED_LABEL;
+      const list = connectedByPhone.get(phone) ?? [];
+      list.push({
+        tsMs,
+        iso: r.timestampIso,
+        agentSlot: slot,
+        rawAgent: connectedLeg?.displayName ?? UNASSIGNED_LABEL,
+        record: r
+      });
+      connectedByPhone.set(phone, list);
+    }
+  }
+  for (const list of connectedByPhone.values()) {
+    list.sort((a, b) => a.tsMs - b.tsMs);
+  }
+  const eventWiseTotalCalls = periodLegs.length;
+  const incomingLegs = periodLegs.filter((e) => e.leg.direction === "incoming");
+  const incomingMissedLegs = incomingLegs.filter((e) => e.leg.outcome === "missed");
+  const eventWiseMissedCalls = incomingMissedLegs.length;
+  const eventWiseConnectedLegs = periodLegs.filter(
+    (e) => e.leg.outcome === "received" || e.leg.outcome === "connected"
+  ).length;
+  const eventWiseUnsuccessfulLegs = periodLegs.filter(
+    (e) => e.leg.outcome === "missed" || e.leg.outcome === "unsuccessful"
+  ).length;
+  const uniqueCustomerEarliest = /* @__PURE__ */ new Map();
+  for (const entry of periodLegs) {
+    if (!entry.phone) continue;
+    if (!uniqueCustomerEarliest.has(entry.phone)) {
+      uniqueCustomerEarliest.set(entry.phone, entry);
+    }
+  }
+  const totalUniqueCustomers = uniqueCustomerEarliest.size;
+  const uniqueMissedMap = /* @__PURE__ */ new Map();
+  for (const entry of incomingMissedLegs) {
+    if (!entry.phone) continue;
+    const existing = uniqueMissedMap.get(entry.phone);
+    if (!existing) {
+      uniqueMissedMap.set(entry.phone, { earliest: entry, missedEventsCount: 1 });
+    } else {
+      existing.missedEventsCount++;
+    }
+  }
+  const actualUniqueMissed = uniqueMissedMap.size;
+  const customerOutcomes = [];
+  let recoveredUnique = 0;
+  let lostUnique = 0;
+  let pendingWithinWindow = 0;
+  let postPeriodRecoveredCount = 0;
+  const recoverySecondsList = [];
+  for (const [phone, info] of uniqueMissedMap.entries()) {
+    const firstMissedMs = info.earliest.tsMs;
+    const phoneDisplay = formatPhoneDisplay(phone, info.earliest.leg.record.phoneRaw);
+    const firstMissedLabel = `${info.earliest.dateLabel} \xB7 ${info.earliest.displayTime}`;
+    const candidates = connectedByPhone.get(phone) ?? [];
+    const match = candidates.find((c) => c.tsMs > firstMissedMs);
+    const isRecovered = Boolean(match);
+    const recoverySeconds = match ? Math.max(0, Math.round((match.tsMs - firstMissedMs) / 1e3)) : null;
+    const recoveredAfterPeriod = match ? match.tsMs > periodEndMs : false;
+    const withinOpenWindow = !isRecovered && nowMs - firstMissedMs < recoveryWindowMs;
+    if (isRecovered) {
+      recoveredUnique++;
+      if (recoverySeconds !== null) recoverySecondsList.push(recoverySeconds);
+      if (recoveredAfterPeriod) postPeriodRecoveredCount++;
+    } else {
+      lostUnique++;
+      if (withinOpenWindow) pendingWithinWindow++;
+    }
+    customerOutcomes.push({
+      phoneNormalized: phone,
+      phoneDisplay,
+      primaryAgent: info.earliest.slot,
+      missedCallAgent: info.earliest.slot,
+      recoveryAgent: match ? match.agentSlot : null,
+      firstMissedIso: info.earliest.leg.record.timestampIso,
+      firstMissedLabel,
+      firstMissedMs,
+      dateKey: info.earliest.dateKey,
+      hourIndex: info.earliest.hourIndex,
+      missedEventsCount: info.missedEventsCount,
+      firstConnectedIso: match ? match.iso : null,
+      firstConnectedLabel: match ? `${toIstParts(match.iso).displayDate} \xB7 ${toIstParts(match.iso).displayTime}` : null,
+      recoverySeconds,
+      status: isRecovered ? "Recovered" : "Lost",
+      withinOpenWindow,
+      recoveredAfterPeriod
+    });
+  }
+  customerOutcomes.sort((a, b) => b.firstMissedMs - a.firstMissedMs);
+  const uniqueConnectedInPeriod = /* @__PURE__ */ new Set();
+  for (const e of periodLegs) {
+    if (e.phone && (e.leg.outcome === "received" || e.leg.outcome === "connected")) {
+      uniqueConnectedInPeriod.add(e.phone);
+    }
+  }
+  const comparisonRows = [
+    {
+      metric: "Total Calls",
+      eventWise: eventWiseTotalCalls,
+      actualUnique: totalUniqueCustomers,
+      note: "All qualifying call legs vs distinct normalized phone numbers"
+    },
+    {
+      metric: "Missed Calls",
+      eventWise: eventWiseMissedCalls,
+      actualUnique: actualUniqueMissed,
+      note: "Every incoming missed event vs unique customers who missed a call"
+    },
+    {
+      metric: "Recovered",
+      eventWise: eventWiseConnectedLegs,
+      actualUnique: recoveredUnique,
+      note: "Connected/received call legs vs unique missed customers subsequently connected"
+    },
+    {
+      metric: "Lost",
+      eventWise: eventWiseUnsuccessfulLegs,
+      actualUnique: lostUnique,
+      note: "Unsuccessful call legs vs unique missed customers not yet connected"
+    }
+  ];
+  const allSlots = [...APPROVED_AGENTS, UNASSIGNED_LABEL];
+  const agentEvents = /* @__PURE__ */ new Map();
+  const agentMissedEvents = /* @__PURE__ */ new Map();
+  const agentUniqueCust = /* @__PURE__ */ new Map();
+  const agentUniqueMissed = /* @__PURE__ */ new Map();
+  const agentRecoveredUnique = /* @__PURE__ */ new Map();
+  const agentLostUnique = /* @__PURE__ */ new Map();
+  const agentPendingWindow = /* @__PURE__ */ new Map();
+  const agentRecoveryTimes = /* @__PURE__ */ new Map();
+  for (const s of allSlots) {
+    agentEvents.set(s, 0);
+    agentMissedEvents.set(s, 0);
+    agentUniqueCust.set(s, 0);
+    agentUniqueMissed.set(s, 0);
+    agentRecoveredUnique.set(s, 0);
+    agentLostUnique.set(s, 0);
+    agentPendingWindow.set(s, 0);
+    agentRecoveryTimes.set(s, []);
+  }
+  for (const e of periodLegs) {
+    agentEvents.set(e.slot, (agentEvents.get(e.slot) ?? 0) + 1);
+    if (e.leg.direction === "incoming" && e.leg.outcome === "missed") {
+      agentMissedEvents.set(e.slot, (agentMissedEvents.get(e.slot) ?? 0) + 1);
+    }
+  }
+  for (const entry of uniqueCustomerEarliest.values()) {
+    agentUniqueCust.set(entry.slot, (agentUniqueCust.get(entry.slot) ?? 0) + 1);
+  }
+  for (const co of customerOutcomes) {
+    agentUniqueMissed.set(co.primaryAgent, (agentUniqueMissed.get(co.primaryAgent) ?? 0) + 1);
+    if (co.status === "Recovered") {
+      agentRecoveredUnique.set(
+        co.primaryAgent,
+        (agentRecoveredUnique.get(co.primaryAgent) ?? 0) + 1
+      );
+      if (co.recoverySeconds !== null) {
+        agentRecoveryTimes.get(co.primaryAgent)?.push(co.recoverySeconds);
+      }
+    } else {
+      agentLostUnique.set(co.primaryAgent, (agentLostUnique.get(co.primaryAgent) ?? 0) + 1);
+      if (co.withinOpenWindow) {
+        agentPendingWindow.set(
+          co.primaryAgent,
+          (agentPendingWindow.get(co.primaryAgent) ?? 0) + 1
+        );
+      }
+    }
+  }
+  const agentReconciliationRows = allSlots.map((slot) => {
+    const uniqMissed = agentUniqueMissed.get(slot) ?? 0;
+    const recUniq = agentRecoveredUnique.get(slot) ?? 0;
+    return {
+      agentName: slot,
+      extension: extensionByAgent.get(slot) ?? "",
+      isUnassignedRow: slot === UNASSIGNED_LABEL,
+      totalCallEvents: agentEvents.get(slot) ?? 0,
+      totalUniqueCustomers: agentUniqueCust.get(slot) ?? 0,
+      eventWiseMissedCalls: agentMissedEvents.get(slot) ?? 0,
+      actualUniqueMissedCustomers: uniqMissed,
+      recoveredUniqueCustomers: recUniq,
+      lostUniqueCustomers: agentLostUnique.get(slot) ?? 0,
+      pendingWithinWindow: agentPendingWindow.get(slot) ?? 0,
+      avgRecoverySeconds: avgOrNull(agentRecoveryTimes.get(slot) ?? []),
+      recoveryRatePct: pctOrNull(recUniq, uniqMissed)
+    };
+  });
+  const sumAgentEvents = agentReconciliationRows.reduce((s, r) => s + r.totalCallEvents, 0);
+  const sumAgentUniqueCust = agentReconciliationRows.reduce(
+    (s, r) => s + r.totalUniqueCustomers,
+    0
+  );
+  const sumAgentEventMissed = agentReconciliationRows.reduce(
+    (s, r) => s + r.eventWiseMissedCalls,
+    0
+  );
+  const sumAgentUniqueMissed = agentReconciliationRows.reduce(
+    (s, r) => s + r.actualUniqueMissedCustomers,
+    0
+  );
+  const sumAgentRecovered = agentReconciliationRows.reduce(
+    (s, r) => s + r.recoveredUniqueCustomers,
+    0
+  );
+  const sumAgentLost = agentReconciliationRows.reduce((s, r) => s + r.lostUniqueCustomers, 0);
+  const agentReconciliationTotal = {
+    agentName: "TEAM TOTAL",
+    extension: "",
+    isUnassignedRow: false,
+    totalCallEvents: sumAgentEvents,
+    totalUniqueCustomers: sumAgentUniqueCust,
+    eventWiseMissedCalls: sumAgentEventMissed,
+    actualUniqueMissedCustomers: sumAgentUniqueMissed,
+    recoveredUniqueCustomers: sumAgentRecovered,
+    lostUniqueCustomers: sumAgentLost,
+    pendingWithinWindow,
+    avgRecoverySeconds: avgOrNull(recoverySecondsList),
+    recoveryRatePct: pctOrNull(sumAgentRecovered, sumAgentUniqueMissed)
+  };
+  const recAgentMap = /* @__PURE__ */ new Map();
+  const recAgentTimes = /* @__PURE__ */ new Map();
+  for (const slot of allSlots) {
+    recAgentMap.set(slot, {
+      agentName: slot,
+      extension: extensionByAgent.get(slot) ?? "",
+      isUnassignedRow: slot === UNASSIGNED_LABEL,
+      missedCustomersOwned: 0,
+      recoveredAsMissedOwner: 0,
+      recoveredAsRecoveryAgent: 0,
+      avgRecoverySecondsAsRecoveryAgent: null,
+      rec5: 0,
+      rec10: 0,
+      rec15: 0,
+      rec20: 0,
+      rec25: 0,
+      rec30: 0,
+      rec60: 0,
+      recAbove60: 0
+    });
+    recAgentTimes.set(slot, []);
+  }
+  const pairCounts = /* @__PURE__ */ new Map();
+  const cumBucketCounts = /* @__PURE__ */ new Map();
+  for (const m of CUMULATIVE_MINUTES) cumBucketCounts.set(m, 0);
+  let above60Count = 0;
+  for (const co of customerOutcomes) {
+    const ownerRow = recAgentMap.get(co.missedCallAgent);
+    if (ownerRow) {
+      ownerRow.missedCustomersOwned++;
+      if (co.status === "Recovered") ownerRow.recoveredAsMissedOwner++;
+    }
+    if (co.status === "Recovered" && co.recoveryAgent && co.recoverySeconds !== null) {
+      const minutes = co.recoverySeconds / 60;
+      const recRow = recAgentMap.get(co.recoveryAgent);
+      if (recRow) {
+        recRow.recoveredAsRecoveryAgent++;
+        recAgentTimes.get(co.recoveryAgent)?.push(co.recoverySeconds);
+        if (minutes <= 5) recRow.rec5++;
+        if (minutes <= 10) recRow.rec10++;
+        if (minutes <= 15) recRow.rec15++;
+        if (minutes <= 20) recRow.rec20++;
+        if (minutes <= 25) recRow.rec25++;
+        if (minutes <= 30) recRow.rec30++;
+        if (minutes <= 60) recRow.rec60++;
+        else recRow.recAbove60++;
+      }
+      for (const m of CUMULATIVE_MINUTES) {
+        if (minutes <= m) cumBucketCounts.set(m, (cumBucketCounts.get(m) ?? 0) + 1);
+      }
+      if (minutes > 60) above60Count++;
+      const pairKey = `${co.missedCallAgent}||${co.recoveryAgent}`;
+      const existingPair = pairCounts.get(pairKey) ?? {
+        missed: co.missedCallAgent,
+        recovery: co.recoveryAgent,
+        times: [],
+        count: 0
+      };
+      existingPair.count++;
+      existingPair.times.push(co.recoverySeconds);
+      pairCounts.set(pairKey, existingPair);
+    }
+  }
+  const recoveryAgentRows = allSlots.map((slot) => {
+    const row = recAgentMap.get(slot);
+    return {
+      ...row,
+      avgRecoverySecondsAsRecoveryAgent: avgOrNull(recAgentTimes.get(slot) ?? [])
+    };
+  });
+  const recoveryAgentTotal = {
+    agentName: "TEAM TOTAL",
+    extension: "",
+    isUnassignedRow: false,
+    missedCustomersOwned: recoveryAgentRows.reduce((s, r) => s + r.missedCustomersOwned, 0),
+    recoveredAsMissedOwner: recoveryAgentRows.reduce((s, r) => s + r.recoveredAsMissedOwner, 0),
+    recoveredAsRecoveryAgent: recoveryAgentRows.reduce(
+      (s, r) => s + r.recoveredAsRecoveryAgent,
+      0
+    ),
+    avgRecoverySecondsAsRecoveryAgent: avgOrNull(recoverySecondsList),
+    rec5: recoveryAgentRows.reduce((s, r) => s + r.rec5, 0),
+    rec10: recoveryAgentRows.reduce((s, r) => s + r.rec10, 0),
+    rec15: recoveryAgentRows.reduce((s, r) => s + r.rec15, 0),
+    rec20: recoveryAgentRows.reduce((s, r) => s + r.rec20, 0),
+    rec25: recoveryAgentRows.reduce((s, r) => s + r.rec25, 0),
+    rec30: recoveryAgentRows.reduce((s, r) => s + r.rec30, 0),
+    rec60: recoveryAgentRows.reduce((s, r) => s + r.rec60, 0),
+    recAbove60: recoveryAgentRows.reduce((s, r) => s + r.recAbove60, 0)
+  };
+  const crossAgentPairs = [...pairCounts.values()].map((p) => ({
+    missedCallAgent: p.missed,
+    recoveryAgent: p.recovery,
+    count: p.count,
+    avgRecoverySeconds: avgOrNull(p.times)
+  })).sort((a, b) => b.count - a.count).slice(0, 40);
+  const dayStats = /* @__PURE__ */ new Map();
+  const hourStats = Array.from({ length: 24 }, (_, hourIndex) => ({
+    hourIndex,
+    hourRangeLabel: formatHourRangeLabel(hourIndex),
+    incoming: 0,
+    missed: 0,
+    recTimes: []
+  }));
+  for (const e of incomingLegs) {
+    const ds = dayStats.get(e.dateKey) ?? {
+      label: e.dateLabel,
+      incoming: 0,
+      missed: 0,
+      recTimes: []
+    };
+    ds.incoming++;
+    if (e.leg.outcome === "missed") ds.missed++;
+    dayStats.set(e.dateKey, ds);
+    hourStats[e.hourIndex].incoming++;
+    if (e.leg.outcome === "missed") hourStats[e.hourIndex].missed++;
+  }
+  for (const co of customerOutcomes) {
+    if (co.status === "Recovered" && co.recoverySeconds !== null) {
+      const ds = dayStats.get(co.dateKey);
+      if (ds) ds.recTimes.push(co.recoverySeconds);
+      hourStats[co.hourIndex].recTimes.push(co.recoverySeconds);
+    }
+  }
+  const overallDay = [...dayStats.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([dateKey, d]) => ({
+    dateKey,
+    dateLabel: d.label,
+    totalIncomingCalls: d.incoming,
+    totalMissedCalls: d.missed,
+    missedPercentage: pctOrNull(d.missed, d.incoming),
+    recoveredCount: d.recTimes.length,
+    avgRecoverySeconds: avgOrNull(d.recTimes)
+  }));
+  const overallHour = hourStats.map((h) => ({
+    hourIndex: h.hourIndex,
+    hourRangeLabel: h.hourRangeLabel,
+    totalIncomingCalls: h.incoming,
+    totalMissedCalls: h.missed,
+    missedPercentage: pctOrNull(h.missed, h.incoming),
+    recoveredCount: h.recTimes.length,
+    avgRecoverySeconds: avgOrNull(h.recTimes)
+  }));
+  const dailyTotalIncoming = overallDay.reduce((s, d) => s + d.totalIncomingCalls, 0);
+  const dailyTotalMissed = overallDay.reduce((s, d) => s + d.totalMissedCalls, 0);
+  const dailyTotalRecovered = overallDay.reduce((s, d) => s + d.recoveredCount, 0);
+  const hourlyTotalIncoming = overallHour.reduce((s, h) => s + h.totalIncomingCalls, 0);
+  const hourlyTotalMissed = overallHour.reduce((s, h) => s + h.totalMissedCalls, 0);
+  const hourlyTotalRecovered = overallHour.reduce((s, h) => s + h.recoveredCount, 0);
+  const dailyTotalsMatchHourly = dailyTotalIncoming === hourlyTotalIncoming && dailyTotalMissed === hourlyTotalMissed && dailyTotalRecovered === hourlyTotalRecovered;
+  const overallTotal = {
+    label: "OVERALL TOTAL",
+    totalIncomingCalls: dailyTotalIncoming,
+    totalMissedCalls: dailyTotalMissed,
+    missedPercentage: pctOrNull(dailyTotalMissed, dailyTotalIncoming),
+    recoveredCount: dailyTotalRecovered,
+    avgRecoverySeconds: avgOrNull(recoverySecondsList)
+  };
+  const reconciliationChecks = [
+    {
+      id: "total_call_events",
+      label: "Total Call Events = Sum(21 Agents) + Unassigned",
+      expected: eventWiseTotalCalls,
+      actual: sumAgentEvents,
+      delta: sumAgentEvents - eventWiseTotalCalls,
+      passed: sumAgentEvents === eventWiseTotalCalls,
+      detail: "Every incoming and outgoing call leg attributed to one row."
+    },
+    {
+      id: "total_unique_customers",
+      label: "Total Unique Customers = Sum(21 Agents) + Unassigned",
+      expected: totalUniqueCustomers,
+      actual: sumAgentUniqueCust,
+      delta: sumAgentUniqueCust - totalUniqueCustomers,
+      passed: sumAgentUniqueCust === totalUniqueCustomers,
+      detail: "Each normalized phone number attributed to its earliest event agent."
+    },
+    {
+      id: "event_wise_missed",
+      label: "Event-wise Missed = Sum(21 Agents) + Unassigned",
+      expected: eventWiseMissedCalls,
+      actual: sumAgentEventMissed,
+      delta: sumAgentEventMissed - eventWiseMissedCalls,
+      passed: sumAgentEventMissed === eventWiseMissedCalls,
+      detail: "Every incoming missed event counted without deduplication."
+    },
+    {
+      id: "actual_unique_missed",
+      label: "Actual Unique Missed = Sum(21 Agents) + Unassigned",
+      expected: actualUniqueMissed,
+      actual: sumAgentUniqueMissed,
+      delta: sumAgentUniqueMissed - actualUniqueMissed,
+      passed: sumAgentUniqueMissed === actualUniqueMissed,
+      detail: "Each missed customer assigned once to their earliest missed event agent."
+    },
+    {
+      id: "unique_outcome_balance",
+      label: "Recovered Unique + Lost Unique = Actual Unique Missed",
+      expected: actualUniqueMissed,
+      actual: recoveredUnique + lostUnique,
+      delta: recoveredUnique + lostUnique - actualUniqueMissed,
+      passed: recoveredUnique + lostUnique === actualUniqueMissed,
+      detail: `Includes ${pendingWithinWindow} customer(s) still within the ${recoveryWindowHours}h recovery window.`
+    },
+    {
+      id: "recovery_agent_credit_balance",
+      label: "Sum(Recovery Agent Credits) = Recovered Unique",
+      expected: recoveredUnique,
+      actual: recoveryAgentTotal.recoveredAsRecoveryAgent,
+      delta: recoveryAgentTotal.recoveredAsRecoveryAgent - recoveredUnique,
+      passed: recoveryAgentTotal.recoveredAsRecoveryAgent === recoveredUnique,
+      detail: "Each recovered unique customer credits exactly one Recovery Agent."
+    },
+    {
+      id: "daily_vs_hourly",
+      label: "Daily Totals = Hourly Totals (Incoming, Missed & Recovered)",
+      expected: dailyTotalIncoming + dailyTotalMissed + dailyTotalRecovered,
+      actual: hourlyTotalIncoming + hourlyTotalMissed + hourlyTotalRecovered,
+      delta: hourlyTotalIncoming + hourlyTotalMissed + hourlyTotalRecovered - (dailyTotalIncoming + dailyTotalMissed + dailyTotalRecovered),
+      passed: dailyTotalsMatchHourly,
+      detail: `Daily (${dailyTotalIncoming}/${dailyTotalMissed}/${dailyTotalRecovered}) vs Hourly (${hourlyTotalIncoming}/${hourlyTotalMissed}/${hourlyTotalRecovered}).`
+    }
+  ];
+  const missingPhoneRecords = [];
+  const invalidPhoneRecords = [];
+  const missingTimestampRecords = [];
+  const invalidDirectionRecords = [];
+  const noExplicitUidRecords = [];
+  const unassignedAgentRecords = [];
+  const unknownAgentRecords = [];
+  const uidCounts = /* @__PURE__ */ new Map();
+  const statusByPhoneTs = /* @__PURE__ */ new Map();
+  for (const r of periodRecords) {
+    const norm = normalizePhone(r.phoneNormalized || r.phoneRaw);
+    if (!norm && !r.phoneRaw.trim()) {
+      missingPhoneRecords.push(r.uid);
+    } else if (!isValidPhone(norm)) {
+      invalidPhoneRecords.push(`${r.uid} (${r.phoneRaw || norm})`);
+    }
+    const tsMs = Date.parse(r.timestampIso);
+    if (!r.timestampIso || !Number.isFinite(tsMs)) {
+      missingTimestampRecords.push(r.uid);
+    }
+    const dirRaw = `${r.callType} ${r.event}`.toLowerCase();
+    const looksIncoming = dirRaw.includes("in") || dirRaw.includes("miss") || r.sourceKind === "missed_call_detail";
+    const looksOutgoing = dirRaw.includes("out") || dirRaw.includes("callback") || dirRaw.includes("dial");
+    if (!looksIncoming && !looksOutgoing) {
+      invalidDirectionRecords.push(`${r.uid} (${r.callType || r.event || "blank"})`);
+    }
+    if (!r.uid || r.uid.startsWith("SYNTH-") || r.uid.startsWith("GEN-") || r.uid.startsWith("AUTO-")) {
+      noExplicitUidRecords.push(r.uid || "(empty)");
+    }
+    uidCounts.set(r.uid, (uidCounts.get(r.uid) ?? 0) + 1);
+    if (norm && Number.isFinite(tsMs)) {
+      const key = `${norm}::${Math.floor(tsMs / 1e3)}`;
+      const bucket = statusByPhoneTs.get(key) ?? /* @__PURE__ */ new Set();
+      const isConn = isConnectedEvent(r);
+      const isMiss = isMissedCallEvent(r);
+      if (isConn) bucket.add("connected");
+      else if (isMiss) bucket.add("missed");
+      else if (isOutgoingCallEvent(r)) bucket.add("outgoing_unsuccessful");
+      statusByPhoneTs.set(key, bucket);
+    }
+    const legs = expandRecordToLegs(r, agentMappings);
+    for (const l of legs) {
+      if (!l.displayName || l.displayName === UNASSIGNED_LABEL) {
+        unassignedAgentRecords.push(r.uid);
+      } else if (!l.isApprovedRoster) {
+        unknownAgentRecords.push(`${l.displayName} (${r.uid})`);
+      }
+    }
+  }
+  const duplicateEventIds = [...uidCounts.entries()].filter(([, count]) => count > 1).map(([uid, count]) => `${uid} (\xD7${count})`);
+  const conflictingStatuses = [...statusByPhoneTs.entries()].filter(([, set]) => set.size > 1).map(([key, set]) => `${key.split("::")[0]} (${[...set].join(" vs ")})`);
+  const makeDiag = (id, label, list, severityWhenNonZero, detail) => ({
+    id,
+    label,
+    count: list.length,
+    severity: list.length === 0 ? "ok" : severityWhenNonZero,
+    detail,
+    samples: list.slice(0, 6)
+  });
+  const dataQualityDiagnostics = [
+    makeDiag(
+      "missing_phone",
+      "Missing Phone Numbers",
+      missingPhoneRecords,
+      "error",
+      "Call records with empty raw and normalized phone fields."
+    ),
+    makeDiag(
+      "invalid_phone",
+      "Invalid Phone Numbers",
+      invalidPhoneRecords,
+      "warning",
+      "Normalized phone numbers outside 7\u201315 numeric digits."
+    ),
+    makeDiag(
+      "unknown_agents",
+      "Unknown / Unmapped Agents",
+      unknownAgentRecords,
+      "warning",
+      "Named agents not in the 21 approved roster; grouped under Unassigned."
+    ),
+    makeDiag(
+      "unassigned_records",
+      "Unassigned Records",
+      unassignedAgentRecords,
+      "warning",
+      "Call legs with no agent listed in MyOperator User Detail."
+    ),
+    makeDiag(
+      "duplicate_uids",
+      "Duplicate Event IDs (UID)",
+      duplicateEventIds,
+      "error",
+      "Records sharing identical UID inside the selected period."
+    ),
+    makeDiag(
+      "conflicting_statuses",
+      "Conflicting Call Statuses",
+      conflictingStatuses,
+      "warning",
+      "Same phone number and second having conflicting call outcomes."
+    ),
+    makeDiag(
+      "missing_timestamps",
+      "Missing / Invalid Timestamps",
+      missingTimestampRecords,
+      "error",
+      "Records lacking a valid ISO timestamp."
+    ),
+    makeDiag(
+      "invalid_direction",
+      "Invalid / Unclear Call Direction",
+      invalidDirectionRecords,
+      "warning",
+      "Records whose event/type cannot be classified as incoming or outgoing."
+    ),
+    makeDiag(
+      "no_explicit_uid",
+      "Records Without Explicit UID",
+      noExplicitUidRecords,
+      "warning",
+      "Rows that required a generated/synthetic UID during import."
+    )
+  ];
+  const nonRosterAgentNames = [...nonRosterMap.entries()].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count);
+  const hasSampleData = importBatches.some((b) => b.fileType === "sample_seed");
+  return {
+    activePeriodLabel: formatPeriodLabel(dateOnlyFilters, periodRecords),
+    timezone: "Asia/Kolkata",
+    recoveryWindowHours,
+    totalStoredRecords: allRecords.length,
+    comparisonRows,
+    overallDay,
+    overallHour,
+    overallTotal,
+    agentReconciliationRows,
+    agentReconciliationTotal,
+    recoverySummary: {
+      actualUniqueMissed,
+      recoveredUnique,
+      lostUnique,
+      pendingWithinWindow,
+      recoveryPct: pctOrNull(recoveredUnique, actualUniqueMissed),
+      lostPct: pctOrNull(lostUnique, actualUniqueMissed),
+      avgRecoverySeconds: avgOrNull(recoverySecondsList),
+      postPeriodRecoveredCount,
+      cumulativeBuckets: CUMULATIVE_MINUTES.map((m) => {
+        const count = cumBucketCounts.get(m) ?? 0;
+        return {
+          label: `Within ${m} Min`,
+          minutes: m,
+          count,
+          pct: pctOrNull(count, actualUniqueMissed)
+        };
+      }),
+      above60Count,
+      above60Pct: pctOrNull(above60Count, actualUniqueMissed)
+    },
+    recoveryAgentRows,
+    recoveryAgentTotal,
+    crossAgentPairs,
+    reconciliationChecks,
+    reconciliationAllPassed: reconciliationChecks.every((c) => c.passed),
+    dataQualityDiagnostics,
+    dailyTotalsMatchHourly,
+    nonRosterAgentNames,
+    customerOutcomes: customerOutcomes.slice(0, 500).map((c) => ({
+      phoneNormalized: c.phoneNormalized,
+      phoneDisplay: c.phoneDisplay,
+      primaryAgent: c.primaryAgent,
+      missedCallAgent: c.missedCallAgent,
+      recoveryAgent: c.recoveryAgent,
+      firstMissedIso: c.firstMissedIso,
+      firstMissedLabel: c.firstMissedLabel,
+      missedEventsCount: c.missedEventsCount,
+      firstConnectedIso: c.firstConnectedIso,
+      firstConnectedLabel: c.firstConnectedLabel,
+      recoverySeconds: c.recoverySeconds,
+      status: c.status,
+      withinOpenWindow: c.withinOpenWindow,
+      recoveredAfterPeriod: c.recoveredAfterPeriod
+    })),
+    hasSampleData
+  };
+}
+
+// server/db.ts
+import fs from "node:fs";
+import path from "node:path";
+import { Pool } from "pg";
+var DEFAULT_SETTINGS = {
+  slaThresholdMinutes: 5,
+  observationWindowHours: 24,
+  minSampleForRanking: 5,
+  defaultDateRange: "last30",
+  timezone: "Asia/Kolkata",
+  retentionDays: 730,
+  departments: [...DEFAULT_DEPARTMENTS],
+  scoreWeights: {
+    recoveryRate: 40,
+    slaCompliance: 30,
+    fastRecovery: 20,
+    lowLostRate: 10
+  },
+  updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+};
+var DATA_DIR = path.resolve(process.cwd(), "data");
+var STORE_PATH = path.resolve(DATA_DIR, "pulseline-store.json");
+var pgPool = null;
+var pgInitialized = false;
+var memoryStore = null;
+function isPostgresConfigured() {
+  return Boolean(process.env.DATABASE_URL && process.env.DATABASE_URL.trim().length > 0);
+}
+function getPool() {
+  if (!pgPool) {
+    pgPool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      max: 12,
+      idleTimeoutMillis: 3e4,
+      connectionTimeoutMillis: 1e4
+    });
+  }
+  return pgPool;
+}
+async function checkDatabaseHealth() {
+  const started = Date.now();
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPool();
+      await pool.query("SELECT 1");
+      return { mode: "postgres", ok: true, latencyMs: Date.now() - started };
+    } catch {
+      return { mode: "postgres", ok: false, latencyMs: Date.now() - started };
+    }
+  }
+  return { mode: "local", ok: true, latencyMs: Date.now() - started };
+}
+async function ensurePostgresSchema() {
+  if (pgInitialized) return;
+  const migrationUrl = (process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || "").trim();
+  const useSeparatePool = Boolean(process.env.DATABASE_URL_UNPOOLED && process.env.DATABASE_URL_UNPOOLED.trim()) && migrationUrl !== (process.env.DATABASE_URL || "").trim();
+  const pool = useSeparatePool ? new Pool({
+    connectionString: migrationUrl,
+    max: 2,
+    idleTimeoutMillis: 1e4,
+    connectionTimeoutMillis: 1e4
+  }) : getPool();
+  try {
+    const migration001 = path.resolve(process.cwd(), "server/migrations/001_initial_schema.sql");
+    if (fs.existsSync(migration001)) {
+      await pool.query(fs.readFileSync(migration001, "utf-8"));
+    }
+    const migration002 = path.resolve(
+      process.cwd(),
+      "server/migrations/002_batch_protection_and_diagnostics.sql"
+    );
+    if (fs.existsSync(migration002)) {
+      await pool.query(fs.readFileSync(migration002, "utf-8"));
+    }
+    for (let i = 0; i < APPROVED_AGENTS.length; i++) {
+      const name = APPROVED_AGENTS[i];
+      await pool.query(
+        `INSERT INTO agents (agent_name, department, is_active, sort_order)
+         VALUES ($1, $2, TRUE, $3)
+         ON CONFLICT (agent_name) DO NOTHING`,
+        [name, inferDefaultDepartment(name), i + 1]
+      );
+    }
+    pgInitialized = true;
+  } finally {
+    if (useSeparatePool) {
+      await pool.end();
+    }
+  }
+}
+function inferDefaultDepartment(agentName) {
+  const lower = agentName.toLowerCase();
+  if (lower.includes("night")) return "Night Shift";
+  if (lower.includes("emergency")) return "Emergency";
+  if (lower.includes("ipd")) return "IPD";
+  if (lower.includes("hyderabad")) return "Hyderabad";
+  if (lower.includes("gk landline") || lower.includes("patient care")) return "Reception";
+  return "OPD";
+}
+function loadLocalStore() {
+  if (memoryStore) return memoryStore;
+  try {
+    if (fs.existsSync(STORE_PATH)) {
+      const raw = fs.readFileSync(STORE_PATH, "utf-8");
+      const parsed = JSON.parse(raw);
+      memoryStore = {
+        settings: {
+          ...DEFAULT_SETTINGS,
+          ...parsed.settings ?? {},
+          scoreWeights: {
+            ...DEFAULT_SETTINGS.scoreWeights,
+            ...parsed.settings?.scoreWeights ?? {}
+          }
+        },
+        callRecords: Array.isArray(parsed.callRecords) ? parsed.callRecords : [],
+        importBatches: Array.isArray(parsed.importBatches) ? parsed.importBatches : [],
+        leadOverrides: Array.isArray(parsed.leadOverrides) ? parsed.leadOverrides : [],
+        leadAuditLog: Array.isArray(parsed.leadAuditLog) ? parsed.leadAuditLog : [],
+        agentMappings: Array.isArray(parsed.agentMappings) ? parsed.agentMappings : [],
+        adminPasswordHash: typeof parsed.adminPasswordHash === "string" ? parsed.adminPasswordHash : null
+      };
+      return memoryStore;
+    }
+  } catch (err) {
+    console.error("Failed to read local store, initializing clean store:", err);
+  }
+  memoryStore = {
+    settings: { ...DEFAULT_SETTINGS },
+    callRecords: [],
+    importBatches: [],
+    leadOverrides: [],
+    leadAuditLog: [],
+    agentMappings: [],
+    adminPasswordHash: null
+  };
+  return memoryStore;
+}
+function persistLocalStore(store) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmpPath = `${STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(store), "utf-8");
+  fs.renameSync(tmpPath, STORE_PATH);
+}
+async function getAllDataSnapshot() {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const [settingsRes, agentsRes, recordsRes, batchesRes, notesRes, auditRes, mappingsRes] = await Promise.all([
+      pool.query("SELECT * FROM settings WHERE id = 1"),
+      pool.query("SELECT id, agent_name FROM agents"),
+      pool.query("SELECT * FROM call_records ORDER BY timestamp DESC"),
+      pool.query("SELECT * FROM import_batches ORDER BY imported_at DESC"),
+      pool.query("SELECT DISTINCT ON (case_key) case_key, follow_up_status, note, updated_by, created_at FROM lead_notes ORDER BY case_key, created_at DESC"),
+      pool.query("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 500"),
+      pool.query("SELECT aa.raw_agent_name, a.agent_name, aa.created_at FROM agent_aliases aa JOIN agents a ON a.id = aa.agent_id ORDER BY aa.created_at DESC")
+    ]);
+    const agentById = /* @__PURE__ */ new Map();
+    for (const a of agentsRes.rows) {
+      agentById.set(Number(a.id), String(a.agent_name));
+    }
+    const s = settingsRes.rows[0];
+    const settings = s ? {
+      slaThresholdMinutes: Number(s.sla_threshold_minutes),
+      observationWindowHours: Number(s.observation_window_hours),
+      minSampleForRanking: Number(s.min_sample_for_ranking),
+      defaultDateRange: String(s.default_date_range ?? "last30"),
+      timezone: String(s.timezone ?? "Asia/Kolkata"),
+      retentionDays: Number(s.retention_days ?? 730),
+      departments: Array.isArray(s.departments_json) ? s.departments_json : [...DEFAULT_DEPARTMENTS],
+      scoreWeights: s.score_weights_json && typeof s.score_weights_json === "object" ? { ...DEFAULT_SETTINGS.scoreWeights, ...s.score_weights_json } : { ...DEFAULT_SETTINGS.scoreWeights },
+      updatedAt: new Date(s.updated_at).toISOString()
+    } : { ...DEFAULT_SETTINGS };
+    const callRecords = recordsRes.rows.map((r) => {
+      const canonical = r.agent_id ? agentById.get(Number(r.agent_id)) ?? null : null;
+      return {
+        uid: String(r.uid),
+        importBatchId: r.import_batch_id ? String(r.import_batch_id) : null,
+        event: String(r.event),
+        callType: String(r.call_type),
+        status: String(r.status),
+        phoneRaw: String(r.phone_number),
+        phoneNormalized: String(r.normalized_phone_number),
+        contactName: String(r.contact_name ?? ""),
+        country: String(r.country ?? "India"),
+        state: String(r.state ?? ""),
+        durationSeconds: Number(r.duration_seconds ?? 0),
+        billableSeconds: Number(r.billable_seconds ?? 0),
+        pulseCount: Number(r.pulse_count ?? 0),
+        timestampIso: new Date(r.timestamp).toISOString(),
+        userDetail: String(r.user_detail ?? ""),
+        agentRaw: String(r.agent_name_raw ?? ""),
+        agentCanonical: canonical,
+        isUnmappedAgent: !canonical && Boolean(String(r.agent_name_raw ?? "").trim()),
+        department: String(r.department ?? "General"),
+        logSource: String(r.log_source ?? "MyOperator"),
+        note: String(r.any_note ?? ""),
+        sourceKind: r.source_kind === "missed_call_detail" ? "missed_call_detail" : "call_record",
+        leadOwnerRaw: String(r.lead_owner_raw ?? ""),
+        connectedDateIso: r.connected_date_iso ? new Date(r.connected_date_iso).toISOString() : null,
+        connectedStatusRaw: String(r.connected_status_raw ?? ""),
+        connectedByRaw: String(r.connected_by_raw ?? ""),
+        createdAt: new Date(r.created_at).toISOString()
+      };
+    });
+    const importBatches = batchesRes.rows.map((b) => ({
+      id: String(b.id),
+      fileName: String(b.file_name),
+      fileType: b.file_type,
+      format: b.format,
+      totalRows: Number(b.total_records),
+      validRows: Number(b.valid_records ?? b.successful_records ?? 0),
+      importedRows: Number(b.successful_records),
+      duplicateRows: Number(b.duplicate_records),
+      invalidRows: Number(b.invalid_records ?? 0),
+      rejectedRows: Number(b.rejected_records ?? b.invalid_records ?? 0),
+      failedRows: Number(b.failed_records),
+      status: b.import_status ?? "completed",
+      fileFingerprint: b.file_fingerprint ? String(b.file_fingerprint) : null,
+      unmappedAgents: Array.isArray(b.unmapped_agents_json) ? b.unmapped_agents_json : [],
+      columnMapping: b.column_mapping_json && typeof b.column_mapping_json === "object" ? b.column_mapping_json : {},
+      notes: String(b.notes ?? ""),
+      createdAt: new Date(b.imported_at).toISOString()
+    }));
+    const leadOverrides = notesRes.rows.map((o) => ({
+      caseKey: String(o.case_key),
+      followUpStatus: o.follow_up_status,
+      notes: String(o.note ?? ""),
+      updatedBy: String(o.updated_by ?? "MIS Operator"),
+      updatedAt: new Date(o.created_at).toISOString()
+    }));
+    const leadAuditLog = auditRes.rows.map((a) => ({
+      id: String(a.id),
+      caseKey: String(a.record_id),
+      phoneNormalized: String(a.phone_normalized ?? ""),
+      action: String(a.action_type),
+      previousStatus: a.previous_value ? String(a.previous_value) : null,
+      newStatus: a.new_value ? String(a.new_value) : null,
+      previousNotes: null,
+      newNotes: null,
+      updatedBy: String(a.updated_by ?? "MIS Operator"),
+      createdAt: new Date(a.created_at).toISOString()
+    }));
+    const agentMappings = mappingsRes.rows.map((m) => ({
+      rawName: String(m.raw_agent_name),
+      canonicalAgent: String(m.agent_name),
+      createdAt: new Date(m.created_at).toISOString()
+    }));
+    return { settings, callRecords, importBatches, leadOverrides, leadAuditLog, agentMappings };
+  }
+  return loadLocalStore();
+}
+async function insertCallRecordsIdempotent(batch, records) {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const agentsRes = await client.query("SELECT id, agent_name FROM agents");
+      const agentIdMap = /* @__PURE__ */ new Map();
+      for (const a of agentsRes.rows) {
+        agentIdMap.set(String(a.agent_name).toLowerCase(), Number(a.id));
+      }
+      await client.query(
+        `INSERT INTO import_batches
+          (id, file_name, file_type, format, total_records, valid_records, successful_records, duplicate_records, invalid_records, rejected_records, failed_records, import_status, file_fingerprint, unmapped_agents_json, column_mapping_json, notes, imported_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,0,0,$7,$8,$9,'processing',$10,$11::jsonb,$12::jsonb,$13,$14,NOW())`,
+        [
+          batch.id,
+          batch.fileName,
+          batch.fileType,
+          batch.format,
+          batch.totalRows,
+          batch.validRows ?? records.length,
+          batch.invalidRows,
+          batch.rejectedRows ?? batch.invalidRows,
+          batch.failedRows,
+          batch.fileFingerprint ?? null,
+          JSON.stringify(batch.unmappedAgents),
+          JSON.stringify(batch.columnMapping),
+          batch.notes,
+          batch.createdAt
+        ]
+      );
+      let imported2 = 0;
+      let duplicates2 = 0;
+      for (const r of records) {
+        const agentId = r.agentCanonical ? agentIdMap.get(r.agentCanonical.toLowerCase()) ?? null : null;
+        const res = await client.query(
+          `INSERT INTO call_records
+            (uid, event, call_type, status, phone_number, normalized_phone_number, contact_name, country, state, agent_id, agent_name_raw, user_detail, department, duration_seconds, billable_seconds, pulse_count, timestamp, log_source, any_note, source_kind, lead_owner_raw, connected_date_iso, connected_status_raw, connected_by_raw, import_batch_id, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
+           ON CONFLICT (uid) DO NOTHING`,
+          [
+            r.uid,
+            r.event,
+            r.callType,
+            r.status,
+            r.phoneRaw,
+            r.phoneNormalized,
+            r.contactName,
+            r.country,
+            r.state,
+            agentId,
+            r.agentRaw,
+            r.userDetail,
+            r.department,
+            r.durationSeconds,
+            r.billableSeconds ?? r.durationSeconds,
+            r.pulseCount ?? (r.durationSeconds > 0 ? Math.ceil(r.durationSeconds / 60) : 0),
+            r.timestampIso,
+            r.logSource,
+            r.note,
+            r.sourceKind,
+            r.leadOwnerRaw,
+            r.connectedDateIso,
+            r.connectedStatusRaw,
+            r.connectedByRaw,
+            r.importBatchId,
+            r.createdAt
+          ]
+        );
+        if ((res.rowCount ?? 0) > 0) imported2++;
+        else duplicates2++;
+      }
+      await client.query(
+        `UPDATE import_batches
+         SET successful_records = $2,
+             duplicate_records = $3,
+             import_status = 'completed',
+             updated_at = NOW()
+         WHERE id = $1`,
+        [batch.id, imported2, batch.duplicateRows + duplicates2]
+      );
+      await client.query("COMMIT");
+      return { imported: imported2, duplicates: duplicates2 };
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  const store = loadLocalStore();
+  const existingUids = new Set(store.callRecords.map((r) => r.uid));
+  let imported = 0;
+  let duplicates = 0;
+  for (const r of records) {
+    if (existingUids.has(r.uid)) {
+      duplicates++;
+      continue;
+    }
+    existingUids.add(r.uid);
+    store.callRecords.push({
+      ...r,
+      billableSeconds: r.billableSeconds ?? r.durationSeconds,
+      pulseCount: r.pulseCount ?? (r.durationSeconds > 0 ? Math.ceil(r.durationSeconds / 60) : 0)
+    });
+    imported++;
+  }
+  store.importBatches.unshift({
+    ...batch,
+    importedRows: imported,
+    duplicateRows: batch.duplicateRows + duplicates
+  });
+  persistLocalStore(store);
+  return { imported, duplicates };
+}
+async function updateSettings(partial) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const current = (await getAllDataSnapshot()).settings;
+    const next = {
+      slaThresholdMinutes: partial.slaThresholdMinutes ?? current.slaThresholdMinutes,
+      observationWindowHours: partial.observationWindowHours ?? current.observationWindowHours,
+      minSampleForRanking: partial.minSampleForRanking ?? current.minSampleForRanking,
+      defaultDateRange: partial.defaultDateRange ?? current.defaultDateRange,
+      timezone: "Asia/Kolkata",
+      retentionDays: partial.retentionDays ?? current.retentionDays,
+      departments: partial.departments ?? current.departments,
+      scoreWeights: partial.scoreWeights ?? current.scoreWeights,
+      updatedAt: now
+    };
+    await pool.query(
+      `UPDATE settings
+       SET sla_threshold_minutes = $1,
+           observation_window_hours = $2,
+           min_sample_for_ranking = $3,
+           default_date_range = $4,
+           timezone = $5,
+           retention_days = $6,
+           departments_json = $7::jsonb,
+           score_weights_json = $8::jsonb,
+           updated_at = $9
+       WHERE id = 1`,
+      [
+        next.slaThresholdMinutes,
+        next.observationWindowHours,
+        next.minSampleForRanking,
+        next.defaultDateRange,
+        next.timezone,
+        next.retentionDays,
+        JSON.stringify(next.departments),
+        JSON.stringify(next.scoreWeights),
+        next.updatedAt
+      ]
+    );
+    return next;
+  }
+  const store = loadLocalStore();
+  store.settings = {
+    slaThresholdMinutes: partial.slaThresholdMinutes ?? store.settings.slaThresholdMinutes,
+    observationWindowHours: partial.observationWindowHours ?? store.settings.observationWindowHours,
+    minSampleForRanking: partial.minSampleForRanking ?? store.settings.minSampleForRanking,
+    defaultDateRange: partial.defaultDateRange ?? store.settings.defaultDateRange,
+    timezone: "Asia/Kolkata",
+    retentionDays: partial.retentionDays ?? store.settings.retentionDays,
+    departments: partial.departments ?? store.settings.departments,
+    scoreWeights: partial.scoreWeights ?? store.settings.scoreWeights,
+    updatedAt: now
+  };
+  persistLocalStore(store);
+  return store.settings;
+}
+async function saveLeadOverrideWithAudit(override, auditEntry) {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `INSERT INTO lead_notes (id, case_key, follow_up_status, note, updated_by, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [
+          `NOTE-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          override.caseKey,
+          override.followUpStatus,
+          override.notes,
+          override.updatedBy,
+          override.updatedAt
+        ]
+      );
+      await client.query(
+        `INSERT INTO audit_logs
+          (id, action_type, record_id, phone_normalized, previous_value, new_value, updated_by, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [
+          auditEntry.id,
+          auditEntry.action,
+          auditEntry.caseKey,
+          auditEntry.phoneNormalized,
+          `${auditEntry.previousStatus ?? ""} | ${auditEntry.previousNotes ?? ""}`.trim(),
+          `${auditEntry.newStatus ?? ""} | ${auditEntry.newNotes ?? ""}`.trim(),
+          auditEntry.updatedBy,
+          auditEntry.createdAt
+        ]
+      );
+      await client.query("COMMIT");
+      return { override, audit: auditEntry };
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  const store = loadLocalStore();
+  const idx = store.leadOverrides.findIndex((o) => o.caseKey === override.caseKey);
+  if (idx >= 0) store.leadOverrides[idx] = override;
+  else store.leadOverrides.push(override);
+  store.leadAuditLog.unshift(auditEntry);
+  if (store.leadAuditLog.length > 500) {
+    store.leadAuditLog = store.leadAuditLog.slice(0, 500);
+  }
+  persistLocalStore(store);
+  return { override, audit: auditEntry };
+}
+async function saveAgentMapping(rawName, canonicalAgent) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const trimmed = rawName.trim();
+  const lower = trimmed.toLowerCase();
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const agentRes = await client.query(
+        "SELECT id FROM agents WHERE LOWER(agent_name) = $1 LIMIT 1",
+        [canonicalAgent.toLowerCase()]
+      );
+      if (agentRes.rows.length === 0) throw new Error("Approved agent not found.");
+      const agentId = Number(agentRes.rows[0].id);
+      await client.query(
+        `INSERT INTO agent_aliases (agent_id, raw_agent_name, created_at)
+         VALUES ($1,$2,$3)
+         ON CONFLICT (raw_agent_name) DO UPDATE SET
+           agent_id = EXCLUDED.agent_id,
+           created_at = EXCLUDED.created_at`,
+        [agentId, trimmed, now]
+      );
+      await client.query(
+        `UPDATE call_records
+         SET agent_id = $2
+         WHERE LOWER(TRIM(agent_name_raw)) = $1 OR LOWER(TRIM(lead_owner_raw)) = $1`,
+        [lower, agentId]
+      );
+      await client.query("COMMIT");
+      return;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  const store = loadLocalStore();
+  const idx = store.agentMappings.findIndex((m) => m.rawName.toLowerCase() === lower);
+  if (idx >= 0) {
+    store.agentMappings[idx] = { rawName: trimmed, canonicalAgent, createdAt: now };
+  } else {
+    store.agentMappings.unshift({ rawName: trimmed, canonicalAgent, createdAt: now });
+  }
+  for (const r of store.callRecords) {
+    if (r.agentRaw.trim().toLowerCase() === lower || r.leadOwnerRaw.trim().toLowerCase() === lower) {
+      r.agentCanonical = canonicalAgent;
+      r.isUnmappedAgent = false;
+    }
+  }
+  persistLocalStore(store);
+}
+async function clearAllData() {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    await pool.query(
+      "TRUNCATE missed_call_events, callback_attempts, missed_call_cases, call_records, import_batches, lead_notes, audit_logs, agent_aliases RESTART IDENTITY CASCADE"
+    );
+    return;
+  }
+  const store = loadLocalStore();
+  store.callRecords = [];
+  store.importBatches = [];
+  store.leadOverrides = [];
+  store.leadAuditLog = [];
+  store.agentMappings = [];
+  persistLocalStore(store);
+}
+async function findBatchByFingerprint(fingerprint) {
+  if (!fingerprint) return null;
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const res = await pool.query(
+      "SELECT * FROM import_batches WHERE file_fingerprint = $1 LIMIT 1",
+      [fingerprint]
+    );
+    if (res.rows.length === 0) return null;
+    const b = res.rows[0];
+    return {
+      id: String(b.id),
+      fileName: String(b.file_name),
+      fileType: b.file_type,
+      format: b.format,
+      totalRows: Number(b.total_records),
+      validRows: Number(b.valid_records ?? b.successful_records ?? 0),
+      importedRows: Number(b.successful_records),
+      duplicateRows: Number(b.duplicate_records),
+      invalidRows: Number(b.invalid_records ?? 0),
+      rejectedRows: Number(b.rejected_records ?? b.invalid_records ?? 0),
+      failedRows: Number(b.failed_records),
+      status: b.import_status ?? "completed",
+      fileFingerprint: b.file_fingerprint ? String(b.file_fingerprint) : null,
+      unmappedAgents: Array.isArray(b.unmapped_agents_json) ? b.unmapped_agents_json : [],
+      columnMapping: b.column_mapping_json && typeof b.column_mapping_json === "object" ? b.column_mapping_json : {},
+      notes: String(b.notes ?? ""),
+      createdAt: new Date(b.imported_at).toISOString()
+    };
+  }
+  const store = loadLocalStore();
+  return store.importBatches.find((b) => b.fileFingerprint === fingerprint) ?? null;
+}
+async function getImportBatchesPaginated(page = 1, pageSize = 25) {
+  const safePage = Math.max(1, Math.floor(page));
+  const safeSize = Math.max(1, Math.min(100, Math.floor(pageSize)));
+  const offset = (safePage - 1) * safeSize;
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const [countRes, rowsRes] = await Promise.all([
+      pool.query("SELECT COUNT(*)::int AS cnt FROM import_batches"),
+      pool.query(
+        `SELECT ib.*,
+                COALESCE(cr.cnt, 0)::int AS linked_record_count
+         FROM import_batches ib
+         LEFT JOIN (
+           SELECT import_batch_id, COUNT(*) AS cnt
+           FROM call_records
+           WHERE import_batch_id IS NOT NULL
+           GROUP BY import_batch_id
+         ) cr ON cr.import_batch_id = ib.id
+         ORDER BY ib.imported_at DESC
+         LIMIT $1 OFFSET $2`,
+        [safeSize, offset]
+      )
+    ]);
+    const total2 = Number(countRes.rows[0]?.cnt ?? 0);
+    const items2 = rowsRes.rows.map((b) => ({
+      id: String(b.id),
+      fileName: String(b.file_name),
+      fileType: b.file_type,
+      format: b.format,
+      totalRows: Number(b.total_records),
+      validRows: Number(b.valid_records ?? b.successful_records ?? 0),
+      importedRows: Number(b.successful_records),
+      duplicateRows: Number(b.duplicate_records),
+      invalidRows: Number(b.invalid_records ?? 0),
+      rejectedRows: Number(b.rejected_records ?? b.invalid_records ?? 0),
+      failedRows: Number(b.failed_records),
+      status: b.import_status ?? "completed",
+      fileFingerprint: b.file_fingerprint ? String(b.file_fingerprint) : null,
+      linkedRecordCount: Number(b.linked_record_count ?? 0),
+      unmappedAgents: Array.isArray(b.unmapped_agents_json) ? b.unmapped_agents_json : [],
+      columnMapping: b.column_mapping_json && typeof b.column_mapping_json === "object" ? b.column_mapping_json : {},
+      notes: String(b.notes ?? ""),
+      createdAt: new Date(b.imported_at).toISOString()
+    }));
+    return {
+      items: items2,
+      total: total2,
+      page: safePage,
+      pageSize: safeSize,
+      totalPages: Math.max(1, Math.ceil(total2 / safeSize))
+    };
+  }
+  const store = loadLocalStore();
+  const countByBatch = /* @__PURE__ */ new Map();
+  for (const r of store.callRecords) {
+    if (r.importBatchId) {
+      countByBatch.set(r.importBatchId, (countByBatch.get(r.importBatchId) ?? 0) + 1);
+    }
+  }
+  const total = store.importBatches.length;
+  const items = store.importBatches.slice(offset, offset + safeSize).map((b) => ({
+    ...b,
+    status: b.status ?? "completed",
+    linkedRecordCount: countByBatch.get(b.id) ?? 0
+  }));
+  return {
+    items,
+    total,
+    page: safePage,
+    pageSize: safeSize,
+    totalPages: Math.max(1, Math.ceil(total / safeSize))
+  };
+}
+async function deleteImportBatch(batchId) {
+  const trimmed = batchId.trim();
+  if (!trimmed) return { deleted: false, fileName: null, deletedRecords: 0 };
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const existing = await client.query(
+        "SELECT id, file_name FROM import_batches WHERE id = $1 LIMIT 1",
+        [trimmed]
+      );
+      if (existing.rows.length === 0) {
+        await client.query("ROLLBACK");
+        return { deleted: false, fileName: null, deletedRecords: 0 };
+      }
+      const fileName2 = String(existing.rows[0].file_name);
+      const delRecords = await client.query(
+        "DELETE FROM call_records WHERE import_batch_id = $1",
+        [trimmed]
+      );
+      await client.query("DELETE FROM import_batches WHERE id = $1", [trimmed]);
+      await client.query(
+        `INSERT INTO audit_logs
+          (id, action_type, record_id, phone_normalized, previous_value, new_value, updated_by, created_at)
+         VALUES ($1,$2,$3,'',$4,'deleted',$5,NOW())`,
+        [
+          `AUD-DEL-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          "BATCH_DELETED",
+          trimmed,
+          `${fileName2} (${delRecords.rowCount ?? 0} call records)`,
+          "Admin"
+        ]
+      );
+      await client.query("COMMIT");
+      return { deleted: true, fileName: fileName2, deletedRecords: delRecords.rowCount ?? 0 };
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  const store = loadLocalStore();
+  const batchIdx = store.importBatches.findIndex((b) => b.id === trimmed);
+  if (batchIdx < 0) return { deleted: false, fileName: null, deletedRecords: 0 };
+  const fileName = store.importBatches[batchIdx].fileName;
+  const before = store.callRecords.length;
+  store.callRecords = store.callRecords.filter((r) => r.importBatchId !== trimmed);
+  const deletedRecords = before - store.callRecords.length;
+  store.importBatches.splice(batchIdx, 1);
+  store.leadAuditLog.unshift({
+    id: `AUD-DEL-${Date.now()}`,
+    caseKey: trimmed,
+    phoneNormalized: "",
+    action: "BATCH_DELETED",
+    previousStatus: `${fileName} (${deletedRecords} records)`,
+    newStatus: "deleted",
+    previousNotes: null,
+    newNotes: null,
+    updatedBy: "Admin",
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  persistLocalStore(store);
+  return { deleted: true, fileName, deletedRecords };
+}
+async function getAdminPasswordHash() {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    const res = await pool.query("SELECT password_hash FROM app_admin_config WHERE id = 1");
+    const hash = res.rows[0]?.password_hash;
+    return typeof hash === "string" && hash.trim() ? hash.trim() : null;
+  }
+  const store = loadLocalStore();
+  return store.adminPasswordHash ?? null;
+}
+async function setAdminPasswordHash(hash) {
+  if (isPostgresConfigured()) {
+    await ensurePostgresSchema();
+    const pool = getPool();
+    await pool.query(
+      `INSERT INTO app_admin_config (id, password_hash, updated_at)
+       VALUES (1, $1, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         password_hash = EXCLUDED.password_hash,
+         updated_at = NOW()`,
+      [hash]
+    );
+    return;
+  }
+  const store = loadLocalStore();
+  store.adminPasswordHash = hash;
+  persistLocalStore(store);
+}
+
 // server/importParser.ts
+import crypto from "node:crypto";
+import Papa from "papaparse";
+import * as XLSX from "xlsx";
 var CALL_RECORD_FIELDS = [
   "uid",
   "event",
@@ -3563,61 +4521,114 @@ function generateSampleDataset(nowMs = Date.now()) {
   return { batch, records };
 }
 
-// server.ts
-dotenv.config({ path: ".env.local" });
-dotenv.config();
-var PORT = Number(process.env.PORT ?? 3e3);
-var isProd = process.env.NODE_ENV === "production";
-var app = express();
-app.set("trust proxy", 1);
-app.use(
-  helmet({
-    contentSecurityPolicy: false,
-    crossOriginEmbedderPolicy: false,
-    frameguard: false
-  })
-);
-app.use((req, res, next) => {
-  const allowedOrigin = process.env.CORS_ORIGIN?.trim();
-  if (allowedOrigin && req.headers.origin === allowedOrigin) {
-    res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+// server/app.ts
+var VALID_OVERVIEW_SCOPES = /* @__PURE__ */ new Set([
+  "day_missed",
+  "hour_calls",
+  "hour_missed",
+  "agent_missed",
+  "agent_recovered_bucket",
+  "day_recovered",
+  "hour_recovered",
+  "total_missed",
+  "total_recovered"
+]);
+var VALID_DRILLDOWN_KINDS = /* @__PURE__ */ new Set([
+  "missed_events",
+  "outgoing_failed",
+  "unique_customers",
+  "connected_customers",
+  "lost_customers",
+  "pending_customers",
+  "callback_attempts",
+  "missed_before_recovery",
+  "recovery_bucket",
+  "never_connected",
+  "hourly_missed",
+  "total_unique_calls",
+  "unique_connected_calls",
+  "unassigned_support_missed"
+]);
+function hashPassword(password) {
+  const salt = crypto2.randomBytes(16).toString("hex");
+  const derived = crypto2.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+function verifyPasswordHash(password, stored) {
+  const parts = stored.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  try {
+    const derived = crypto2.scryptSync(password, salt, 64);
+    const expected = Buffer.from(keyHex, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto2.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
   }
-  if (req.method === "OPTIONS") {
-    res.status(204).end();
-    return;
+}
+function safeEqualStrings(a, b) {
+  const bufA = Buffer.from(a, "utf-8");
+  const bufB = Buffer.from(b, "utf-8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto2.timingSafeEqual(bufA, bufB);
+}
+function extractAdminToken(req) {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string" && auth.toLowerCase().startsWith("bearer ")) {
+    return auth.slice(7).trim();
   }
-  next();
-});
-app.use(express.json({ limit: "2mb" }));
-var apiLimiter = rateLimit({
-  windowMs: 60 * 1e3,
-  max: 240,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "Too many requests. Please wait a moment and try again." }
-});
-var writeLimiter = rateLimit({
-  windowMs: 60 * 1e3,
-  max: 45,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "Too many update requests. Please slow down." }
-});
-app.use("/api", apiLimiter);
-var upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024, files: 1 },
-  fileFilter: (_req, file, cb) => {
-    const lower = file.originalname.toLowerCase();
-    if (lower.endsWith(".csv") || lower.endsWith(".xlsx") || lower.endsWith(".xls")) {
-      cb(null, true);
-    } else {
-      cb(new Error("Only CSV, XLSX, and XLS files are supported."));
+  const header = req.headers["x-admin-secret"];
+  if (typeof header === "string" && header.trim()) {
+    return header.trim();
+  }
+  return "";
+}
+async function getAdminStatus() {
+  const envSecret = process.env.ADMIN_API_SECRET?.trim();
+  if (envSecret) return { configured: true, source: "env" };
+  const dbHash = await getAdminPasswordHash();
+  if (dbHash) return { configured: true, source: "db" };
+  return { configured: false, source: "none" };
+}
+async function verifyAdminToken(token) {
+  if (!token) return false;
+  const envSecret = process.env.ADMIN_API_SECRET?.trim();
+  if (envSecret) {
+    return safeEqualStrings(token, envSecret);
+  }
+  const dbHash = await getAdminPasswordHash();
+  if (!dbHash) return false;
+  return verifyPasswordHash(token, dbHash);
+}
+async function requireAdmin(req, res, next) {
+  try {
+    const status = await getAdminStatus();
+    if (!status.configured) {
+      res.status(401).json({
+        error: "Admin passcode is not configured yet. Please set up an admin passcode to perform write actions.",
+        code: "ADMIN_NOT_CONFIGURED"
+      });
+      return;
     }
+    const token = extractAdminToken(req);
+    const ok = await verifyAdminToken(token);
+    if (!ok) {
+      res.status(401).json({
+        error: "Admin authorization required. Please enter the valid admin passcode.",
+        code: "ADMIN_UNAUTHORIZED"
+      });
+      return;
+    }
+    next();
+  } catch (err) {
+    next(err);
   }
-});
+}
+function computeFileFingerprint(buffer) {
+  return crypto2.createHash("sha256").update(buffer).digest("hex");
+}
 function parseFilters(query) {
   const str = (v) => typeof v === "string" && v.trim() ? v.trim() : void 0;
   const pageRaw = Number(query.page);
@@ -3636,7 +4647,7 @@ function parseFilters(query) {
     sortBy: str(query.sortBy),
     sortDir: query.sortDir === "asc" ? "asc" : "desc",
     page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
-    pageSize: Number.isFinite(pageSizeRaw) && pageSizeRaw >= 10 && pageSizeRaw <= 200 ? Math.floor(pageSizeRaw) : 25
+    pageSize: Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1 && pageSizeRaw <= 200 ? Math.floor(pageSizeRaw) : 25
   };
 }
 function escapeCsvCell(value) {
@@ -3694,41 +4705,6 @@ function sendTabularExport(res, rows, baseFileName, format, sheetName = "Report"
   res.setHeader("Content-Disposition", `attachment; filename="${baseFileName}.csv"`);
   res.send(`\uFEFF${lines.join("\r\n")}`);
 }
-app.get("/api/health", (_req, res) => {
-  res.json({ status: "ok", timezone: "Asia/Kolkata" });
-});
-app.get("/api/health/db", async (_req, res) => {
-  const health = await checkDatabaseHealth();
-  res.json(health);
-});
-app.get("/api/dashboard", async (req, res, next) => {
-  try {
-    const filters = parseFilters(req.query);
-    const snap = await getAllDataSnapshot();
-    const payload = buildDashboardPayload(
-      snap.callRecords,
-      snap.importBatches,
-      snap.leadOverrides,
-      snap.agentMappings,
-      snap.settings,
-      filters
-    );
-    res.json(payload);
-  } catch (err) {
-    next(err);
-  }
-});
-var VALID_OVERVIEW_SCOPES = /* @__PURE__ */ new Set([
-  "day_missed",
-  "hour_calls",
-  "hour_missed",
-  "agent_missed",
-  "agent_recovered_bucket",
-  "day_recovered",
-  "hour_recovered",
-  "total_missed",
-  "total_recovered"
-]);
 function formatAvgDuration(seconds) {
   if (seconds === null || !Number.isFinite(seconds)) return "N/A";
   const total = Math.max(0, Math.round(seconds));
@@ -3749,196 +4725,6 @@ function parseOverviewDrilldownQuery(query) {
     bucketMinutes: Number.isFinite(bucketRaw) && bucketRaw > 0 ? Math.floor(bucketRaw) : void 0
   };
 }
-app.get("/api/overview-report", async (req, res, next) => {
-  try {
-    const filters = parseFilters(req.query);
-    const snap = await getAllDataSnapshot();
-    const payload = buildOverviewReportPayload(
-      snap.callRecords,
-      snap.leadOverrides,
-      snap.agentMappings,
-      snap.settings,
-      filters
-    );
-    res.json(payload);
-  } catch (err) {
-    next(err);
-  }
-});
-app.get("/api/overview-drilldown", async (req, res, next) => {
-  try {
-    const parsed = parseOverviewDrilldownQuery(req.query);
-    if (!parsed) {
-      res.status(400).json({ error: "Invalid overview drilldown scope." });
-      return;
-    }
-    const filters = parseFilters(req.query);
-    const snap = await getAllDataSnapshot();
-    const payload = buildOverviewDrilldownPayload(
-      snap.callRecords,
-      snap.leadOverrides,
-      snap.agentMappings,
-      snap.settings,
-      filters,
-      parsed.scope,
-      {
-        dateKey: parsed.dateKey,
-        hour: parsed.hour,
-        agentName: parsed.agentName,
-        bucketMinutes: parsed.bucketMinutes
-      }
-    );
-    res.json(payload);
-  } catch (err) {
-    next(err);
-  }
-});
-app.get("/api/export/overview-drilldown", async (req, res, next) => {
-  try {
-    const parsed = parseOverviewDrilldownQuery(req.query);
-    if (!parsed) {
-      res.status(400).json({ error: "Invalid overview drilldown export scope." });
-      return;
-    }
-    const format = req.query.format === "xlsx" ? "xlsx" : "csv";
-    const filters = parseFilters(req.query);
-    const snap = await getAllDataSnapshot();
-    const payload = buildOverviewDrilldownPayload(
-      snap.callRecords,
-      snap.leadOverrides,
-      snap.agentMappings,
-      snap.settings,
-      filters,
-      parsed.scope,
-      {
-        dateKey: parsed.dateKey,
-        hour: parsed.hour,
-        agentName: parsed.agentName,
-        bucketMinutes: parsed.bucketMinutes
-      }
-    );
-    const rows = payload.rowType === "call_legs" ? payload.callLegs.map((m) => ({
-      Date: m.dateIst,
-      Time: m.timeIst,
-      Hour: m.hourRangeLabel,
-      "Phone Number": m.phoneDisplay,
-      "Contact Name": m.contactName,
-      Agent: m.agentName,
-      Extension: m.extension,
-      Department: m.department,
-      "Call Event": m.callEvent,
-      Status: m.legStatus,
-      "Row Status": m.rowStatus,
-      Note: m.note
-    })) : payload.cases.map((c) => ({
-      "Phone Number": c.phoneDisplay,
-      "Contact Name": c.contactName,
-      "First Missed Date": c.missedCallDate,
-      "First Missed Time": c.missedCallTime,
-      "Missed Events": 1 + c.repeatMissedCalls,
-      "Connected Date": c.connectedDate ?? "",
-      "Connected Time": c.connectedTime ?? "",
-      "Recovery Duration": formatAvgDuration(c.recoverySeconds),
-      "Recovery Bucket": c.exclusiveBucket,
-      "Lead Owner": c.leadOwner,
-      "Connected By": c.connectedBy ?? "",
-      Status: c.classification
-    }));
-    sendTabularExport(res, rows, `pulseline_overview_${parsed.scope}`, format, payload.title.slice(0, 31));
-  } catch (err) {
-    next(err);
-  }
-});
-app.get("/api/export/overview-table/:table", async (req, res, next) => {
-  try {
-    const table = req.params.table;
-    const format = req.query.format === "xlsx" ? "xlsx" : "csv";
-    const filters = parseFilters(req.query);
-    const snap = await getAllDataSnapshot();
-    const report = buildOverviewReportPayload(
-      snap.callRecords,
-      snap.leadOverrides,
-      snap.agentMappings,
-      snap.settings,
-      filters
-    );
-    if (table === "overall-day") {
-      const rows = [
-        ...report.overallDay.map((d) => ({
-          Date: d.dateLabel,
-          "Total Incoming Calls": d.totalIncomingCalls,
-          "Total Missed Calls": d.totalMissedCalls,
-          "Missed Percentage": d.missedPercentage === null ? "N/A" : `${d.missedPercentage.toFixed(1)}%`,
-          "Average Recovery Time": formatAvgDuration(d.avgRecoverySeconds)
-        })),
-        {
-          Date: report.overallTotal.label,
-          "Total Incoming Calls": report.overallTotal.totalIncomingCalls,
-          "Total Missed Calls": report.overallTotal.totalMissedCalls,
-          "Missed Percentage": report.overallTotal.missedPercentage === null ? "N/A" : `${report.overallTotal.missedPercentage.toFixed(1)}%`,
-          "Average Recovery Time": formatAvgDuration(report.overallTotal.avgRecoverySeconds)
-        }
-      ];
-      sendTabularExport(res, rows, "pulseline_overall_day_performance", format, "Overall Day");
-      return;
-    }
-    if (table === "overall-hour") {
-      const rows = [
-        ...report.overallHour.map((h) => ({
-          Hour: h.hourRangeLabel,
-          "Total Incoming Calls": h.totalIncomingCalls,
-          "Total Missed Calls": h.totalMissedCalls,
-          "Missed Percentage": h.missedPercentage === null ? "N/A" : `${h.missedPercentage.toFixed(1)}%`,
-          "Average Recovery Time": formatAvgDuration(h.avgRecoverySeconds)
-        })),
-        {
-          Hour: report.overallTotal.label,
-          "Total Incoming Calls": report.overallTotal.totalIncomingCalls,
-          "Total Missed Calls": report.overallTotal.totalMissedCalls,
-          "Missed Percentage": report.overallTotal.missedPercentage === null ? "N/A" : `${report.overallTotal.missedPercentage.toFixed(1)}%`,
-          "Average Recovery Time": formatAvgDuration(report.overallTotal.avgRecoverySeconds)
-        }
-      ];
-      sendTabularExport(res, rows, "pulseline_overall_hour_performance", format, "Overall Hour");
-      return;
-    }
-    if (table === "agents") {
-      const rows = [...report.agentRows, report.teamTotal].map((a) => ({
-        "Agent Name": a.agentName,
-        "Total Calls": a.totalCalls,
-        "Total Missed Calls": a.totalMissedCalls,
-        "Recovered Within 5 Min": a.rec5,
-        "Recovered Within 10 Min": a.rec10,
-        "Recovered Within 15 Min": a.rec15,
-        "Recovered Within 20 Min": a.rec20,
-        "Recovered Within 25 Min": a.rec25,
-        "Recovered Within 30 Min": a.rec30,
-        "Recovered Within 60 Min": a.rec60
-      }));
-      sendTabularExport(res, rows, "pulseline_agent_wise_performance", format, "Agent Performance");
-      return;
-    }
-    res.status(404).json({ error: "Unknown overview export table." });
-  } catch (err) {
-    next(err);
-  }
-});
-var VALID_DRILLDOWN_KINDS = /* @__PURE__ */ new Set([
-  "missed_events",
-  "outgoing_failed",
-  "unique_customers",
-  "connected_customers",
-  "lost_customers",
-  "pending_customers",
-  "callback_attempts",
-  "missed_before_recovery",
-  "recovery_bucket",
-  "never_connected",
-  "hourly_missed",
-  "total_unique_calls",
-  "unique_connected_calls",
-  "unassigned_support_missed"
-]);
 function parseDrilldownParams(query) {
   const kindRaw = typeof query.kind === "string" ? query.kind.trim() : "";
   if (!VALID_DRILLDOWN_KINDS.has(kindRaw)) return null;
@@ -3952,51 +4738,237 @@ function parseDrilldownParams(query) {
     hour: Number.isFinite(hourRaw) ? Math.max(0, Math.min(23, Math.floor(hourRaw))) : void 0
   };
 }
-app.get("/api/drilldown", async (req, res, next) => {
-  try {
-    const params = parseDrilldownParams(req.query);
-    if (!params) {
-      res.status(400).json({ error: "Invalid drilldown type requested." });
+function createApiApp() {
+  const app = express();
+  app.set("trust proxy", 1);
+  app.use(
+    helmet({
+      contentSecurityPolicy: false,
+      crossOriginEmbedderPolicy: false,
+      frameguard: false
+    })
+  );
+  app.use((req, res, next) => {
+    const allowedOrigin = process.env.CORS_ORIGIN?.trim();
+    if (allowedOrigin && req.headers.origin === allowedOrigin) {
+      res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Admin-Secret");
+    }
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
       return;
     }
-    const filters = parseFilters(req.query);
-    const snap = await getAllDataSnapshot();
-    const payload = buildDrilldownPayload(
-      snap.callRecords,
-      snap.leadOverrides,
-      snap.agentMappings,
-      snap.settings,
-      filters,
-      params.kind,
-      { maxMinutes: params.maxMinutes, above60: params.above60, hour: params.hour }
-    );
-    res.json(payload);
-  } catch (err) {
-    next(err);
-  }
-});
-app.get("/api/export/drilldown", async (req, res, next) => {
-  try {
-    const params = parseDrilldownParams(req.query);
-    if (!params) {
-      res.status(400).json({ error: "Invalid drilldown export type requested." });
+    next();
+  });
+  app.use(express.json({ limit: "2mb" }));
+  const apiLimiter = rateLimit({
+    windowMs: 60 * 1e3,
+    max: 240,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many requests. Please wait a moment and try again." }
+  });
+  const writeLimiter = rateLimit({
+    windowMs: 60 * 1e3,
+    max: 45,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many update requests. Please slow down." }
+  });
+  app.use("/api", apiLimiter);
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 15 * 1024 * 1024, files: 1 },
+    fileFilter: (_req, file, cb) => {
+      const lower = file.originalname.toLowerCase();
+      if (lower.endsWith(".csv") || lower.endsWith(".xlsx") || lower.endsWith(".xls")) {
+        cb(null, true);
+      } else {
+        cb(new Error("Only CSV, XLSX, and XLS files are supported."));
+      }
+    }
+  });
+  app.get("/api/health", async (_req, res) => {
+    const health = await checkDatabaseHealth();
+    if (!health.ok) {
+      res.status(503).json({
+        status: "error",
+        database: "disconnected",
+        mode: health.mode,
+        timezone: "Asia/Kolkata",
+        latencyMs: health.latencyMs
+      });
       return;
     }
-    const format = req.query.format === "xlsx" ? "xlsx" : "csv";
-    const filters = parseFilters(req.query);
-    const snap = await getAllDataSnapshot();
-    const payload = buildDrilldownPayload(
-      snap.callRecords,
-      snap.leadOverrides,
-      snap.agentMappings,
-      snap.settings,
-      filters,
-      params.kind,
-      { maxMinutes: params.maxMinutes, above60: params.above60, hour: params.hour }
-    );
-    let rows = [];
-    if (payload.rowType === "missed_events") {
-      rows = payload.missedEvents.map((m) => ({
+    res.json({
+      status: "ok",
+      database: "connected",
+      mode: health.mode,
+      timezone: "Asia/Kolkata",
+      latencyMs: health.latencyMs
+    });
+  });
+  app.get("/api/health/db", async (_req, res) => {
+    const health = await checkDatabaseHealth();
+    res.status(health.ok ? 200 : 503).json(health);
+  });
+  app.get("/api/admin/status", async (_req, res, next) => {
+    try {
+      const status = await getAdminStatus();
+      res.json(status);
+    } catch (err) {
+      next(err);
+    }
+  });
+  const adminPasscodeSchema = z.object({
+    passcode: z.string().min(6, "Passcode must be at least 6 characters.").max(128)
+  });
+  app.post("/api/admin/setup", writeLimiter, async (req, res, next) => {
+    try {
+      const status = await getAdminStatus();
+      if (status.configured) {
+        res.status(409).json({
+          error: status.source === "env" ? "Admin passcode is managed by the server ADMIN_API_SECRET environment variable." : "Admin passcode has already been configured."
+        });
+        return;
+      }
+      const parsed = adminPasscodeSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid passcode." });
+        return;
+      }
+      const hash = hashPassword(parsed.data.passcode);
+      await setAdminPasswordHash(hash);
+      res.status(201).json({ ok: true, source: "db" });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.post("/api/admin/verify", writeLimiter, async (req, res, next) => {
+    try {
+      const status = await getAdminStatus();
+      if (!status.configured) {
+        res.status(409).json({ error: "Admin passcode is not configured yet.", code: "ADMIN_NOT_CONFIGURED" });
+        return;
+      }
+      const passcode = typeof req.body?.passcode === "string" ? req.body.passcode.trim() : "";
+      const ok = await verifyAdminToken(passcode);
+      if (!ok) {
+        res.status(401).json({ error: "Incorrect admin passcode." });
+        return;
+      }
+      res.json({ ok: true, source: status.source });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/central-dashboard", async (req, res, next) => {
+    try {
+      const filters = parseFilters(req.query);
+      const winRaw = Number(req.query.recoveryWindowHours);
+      const overrideWindow = Number.isFinite(winRaw) && winRaw >= 1 && winRaw <= 720 ? Math.floor(winRaw) : void 0;
+      const snap = await getAllDataSnapshot();
+      const payload = buildCentralDashboardPayload(
+        snap.callRecords,
+        snap.importBatches,
+        snap.agentMappings,
+        snap.settings,
+        filters,
+        Date.now(),
+        overrideWindow
+      );
+      res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/dashboard", async (req, res, next) => {
+    try {
+      const filters = parseFilters(req.query);
+      const snap = await getAllDataSnapshot();
+      const payload = buildDashboardPayload(
+        snap.callRecords,
+        snap.importBatches,
+        snap.leadOverrides,
+        snap.agentMappings,
+        snap.settings,
+        filters
+      );
+      res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/overview-report", async (req, res, next) => {
+    try {
+      const filters = parseFilters(req.query);
+      const snap = await getAllDataSnapshot();
+      const payload = buildOverviewReportPayload(
+        snap.callRecords,
+        snap.leadOverrides,
+        snap.agentMappings,
+        snap.settings,
+        filters
+      );
+      res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/overview-drilldown", async (req, res, next) => {
+    try {
+      const parsed = parseOverviewDrilldownQuery(req.query);
+      if (!parsed) {
+        res.status(400).json({ error: "Invalid overview drilldown scope." });
+        return;
+      }
+      const filters = parseFilters(req.query);
+      const snap = await getAllDataSnapshot();
+      const payload = buildOverviewDrilldownPayload(
+        snap.callRecords,
+        snap.leadOverrides,
+        snap.agentMappings,
+        snap.settings,
+        filters,
+        parsed.scope,
+        {
+          dateKey: parsed.dateKey,
+          hour: parsed.hour,
+          agentName: parsed.agentName,
+          bucketMinutes: parsed.bucketMinutes
+        }
+      );
+      res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/export/overview-drilldown", async (req, res, next) => {
+    try {
+      const parsed = parseOverviewDrilldownQuery(req.query);
+      if (!parsed) {
+        res.status(400).json({ error: "Invalid overview drilldown export scope." });
+        return;
+      }
+      const format = req.query.format === "xlsx" ? "xlsx" : "csv";
+      const filters = parseFilters(req.query);
+      const snap = await getAllDataSnapshot();
+      const payload = buildOverviewDrilldownPayload(
+        snap.callRecords,
+        snap.leadOverrides,
+        snap.agentMappings,
+        snap.settings,
+        filters,
+        parsed.scope,
+        {
+          dateKey: parsed.dateKey,
+          hour: parsed.hour,
+          agentName: parsed.agentName,
+          bucketMinutes: parsed.bucketMinutes
+        }
+      );
+      const rows = payload.rowType === "call_legs" ? payload.callLegs.map((m) => ({
         Date: m.dateIst,
         Time: m.timeIst,
         Hour: m.hourRangeLabel,
@@ -4006,779 +4978,957 @@ app.get("/api/export/drilldown", async (req, res, next) => {
         Extension: m.extension,
         Department: m.department,
         "Call Event": m.callEvent,
+        Status: m.legStatus,
         "Row Status": m.rowStatus,
-        "Leg Status": m.legStatus,
-        "Multi-Leg Rollover": m.isMultiLegRollover ? "Yes" : "No",
         Note: m.note
-      }));
-    } else if (payload.rowType === "customers") {
-      rows = payload.customers.map((c) => ({
-        "Phone Number": c.phoneDisplay,
-        "Contact Name": c.contactName,
-        "Total Missed Events": c.totalMissedEvents,
-        "Total Connected Events": c.totalConnectedEvents ?? 0,
-        "Missed Events Before Recovery": c.missedEventsBeforeRecovery,
-        "Callback Attempts": c.callbackAttempts,
-        "First Call Date": c.firstMissedLabel,
-        "Last Call Date": c.lastMissedLabel,
-        "Lead Owner": c.assignedAgent,
-        "Connected By": c.connectedBy ?? "",
-        "Recovery Status": c.status,
-        "Recovery Time (min)": c.recoveryMinutes ?? ""
-      }));
-    } else if (payload.rowType === "outgoing_attempts") {
-      rows = payload.outgoingAttempts.map((o) => ({
-        Date: o.dateIst,
-        Time: o.timeIst,
-        "Phone Number": o.phoneDisplay,
-        "Contact Name": o.contactName,
-        Agent: o.agentName,
-        Extension: o.extension,
-        Department: o.department,
-        Event: o.event,
-        Status: o.status,
-        "Duration (sec)": o.durationSeconds,
-        "Linked to Missed Case": o.matchedToMissedCase ? "Yes" : "No",
-        Note: o.note
-      }));
-    } else {
-      rows = payload.cases.map((c) => ({
+      })) : payload.cases.map((c) => ({
         "Phone Number": c.phoneDisplay,
         "Contact Name": c.contactName,
         "First Missed Date": c.missedCallDate,
         "First Missed Time": c.missedCallTime,
-        "Associated Missed Events": 1 + c.repeatMissedCalls,
-        "Lead Owner": c.leadOwner,
-        "Callback Attempts": c.callbackAttempts,
-        "Connected Status": c.connectedStatus,
+        "Missed Events": 1 + c.repeatMissedCalls,
         "Connected Date": c.connectedDate ?? "",
         "Connected Time": c.connectedTime ?? "",
+        "Recovery Duration": formatAvgDuration(c.recoverySeconds),
+        "Recovery Bucket": c.exclusiveBucket,
+        "Lead Owner": c.leadOwner,
         "Connected By": c.connectedBy ?? "",
-        "Recovery Time (min)": c.recoveryMinutes ?? "",
-        Bucket: c.exclusiveBucket,
-        Classification: c.classification,
-        "SLA Status": c.slaStatus,
-        Notes: c.notes
+        Status: c.classification
       }));
+      sendTabularExport(
+        res,
+        rows,
+        `pulseline_overview_${parsed.scope}`,
+        format,
+        payload.title.slice(0, 31)
+      );
+    } catch (err) {
+      next(err);
     }
-    const slug = params.kind === "hourly_missed" ? `pulseline_missed_hour_${String(params.hour ?? 0).padStart(2, "0")}` : params.kind === "recovery_bucket" ? `pulseline_recovery_${params.above60 ? "above_60m" : `within_${params.maxMinutes ?? 60}m`}` : `pulseline_${params.kind}`;
-    sendTabularExport(res, rows, slug, format, payload.title.slice(0, 31));
-  } catch (err) {
-    next(err);
-  }
-});
-app.get("/api/missed-calls", async (req, res, next) => {
-  try {
-    const filters = parseFilters(req.query);
-    const snap = await getAllDataSnapshot();
-    const { cases: allCases } = buildAllMissedCallCases(
-      snap.callRecords,
-      snap.settings,
-      snap.leadOverrides,
-      Date.now(),
-      snap.agentMappings
-    );
-    let filtered = filterCases(allCases, filters);
-    const dir = filters.sortDir === "asc" ? 1 : -1;
-    filtered = [...filtered].sort((a, b) => {
-      switch (filters.sortBy) {
-        case "recoveryMinutes":
-          return ((a.recoveryMinutes ?? 999999) - (b.recoveryMinutes ?? 999999)) * dir;
-        case "callbackAttempts":
-          return (a.callbackAttempts - b.callbackAttempts) * dir;
-        case "repeatMissedCalls":
-          return (a.repeatMissedCalls - b.repeatMissedCalls) * dir;
-        case "leadOwner":
-          return a.leadOwner.localeCompare(b.leadOwner) * dir;
-        case "classification":
-          return a.classification.localeCompare(b.classification) * dir;
-        case "phoneDisplay":
-          return a.phoneNormalized.localeCompare(b.phoneNormalized) * dir;
-        case "elapsedMinutes":
-          return (a.elapsedMinutes - b.elapsedMinutes) * dir;
-        default:
-          return (Date.parse(a.missedCallIso) - Date.parse(b.missedCallIso)) * dir;
-      }
-    });
-    const total = filtered.length;
-    const page = filters.page ?? 1;
-    const pageSize = filters.pageSize ?? 25;
-    const offset = (page - 1) * pageSize;
-    res.json({
-      items: filtered.slice(offset, offset + pageSize),
-      total,
-      page,
-      pageSize,
-      totalPages: Math.max(1, Math.ceil(total / pageSize)),
-      summary: {
-        totalMissed: allCases.length,
-        filteredTotal: total,
-        recovered: filtered.filter((c) => c.classification === "Recovered").length,
-        lost: filtered.filter((c) => c.classification === "Lost").length,
-        pending: filtered.filter((c) => c.classification === "Pending").length,
-        repeatCases: filtered.filter((c) => c.repeatMissedCalls > 0).length
-      }
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-app.get("/api/callbacks", async (req, res, next) => {
-  try {
-    const filters = parseFilters(req.query);
-    const category = typeof req.query.category === "string" ? req.query.category : "awaiting_callback";
-    const ageing = typeof req.query.ageing === "string" ? req.query.ageing : "ALL";
-    const snap = await getAllDataSnapshot();
-    const { cases: allCases } = buildAllMissedCallCases(
-      snap.callRecords,
-      snap.settings,
-      snap.leadOverrides,
-      Date.now(),
-      snap.agentMappings
-    );
-    let filtered = filterCases(allCases, filters);
-    if (category === "awaiting_callback") {
-      filtered = filtered.filter((c) => c.classification !== "Recovered" && c.callbackAttempts === 0);
-    } else if (category === "attempted_not_connected") {
-      filtered = filtered.filter((c) => c.classification !== "Recovered" && c.callbackAttempts > 0);
-    } else if (category === "sla_breached") {
-      filtered = filtered.filter((c) => c.slaBreached);
-    } else if (category === "recovered") {
-      filtered = filtered.filter((c) => c.classification === "Recovered");
-    } else if (category === "lost") {
-      filtered = filtered.filter((c) => c.classification === "Lost");
-    } else if (category === "repeat_customer") {
-      filtered = filtered.filter((c) => c.repeatMissedCalls > 0);
-    }
-    if (ageing && ageing !== "ALL") {
-      filtered = filtered.filter((c) => c.ageingCategory === ageing);
-    }
-    filtered.sort((a, b) => b.elapsedMinutes - a.elapsedMinutes);
-    const total = filtered.length;
-    const page = filters.page ?? 1;
-    const pageSize = filters.pageSize ?? 25;
-    const offset = (page - 1) * pageSize;
-    res.json({
-      items: filtered.slice(offset, offset + pageSize),
-      total,
-      page,
-      pageSize,
-      totalPages: Math.max(1, Math.ceil(total / pageSize))
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-app.get("/api/leads/audit", async (_req, res, next) => {
-  try {
-    const snap = await getAllDataSnapshot();
-    res.json({ items: snap.leadAuditLog });
-  } catch (err) {
-    next(err);
-  }
-});
-var leadUpdateSchema = z.object({
-  followUpStatus: z.enum(FOLLOW_UP_STATUSES),
-  notes: z.string().max(2e3),
-  updatedBy: z.string().min(1).max(80).optional(),
-  phoneNormalized: z.string().max(24).optional()
-});
-app.patch("/api/leads/:caseKey", writeLimiter, async (req, res, next) => {
-  try {
-    const caseKey = decodeURIComponent(req.params.caseKey);
-    if (!caseKey || caseKey.length > 180) {
-      res.status(400).json({ error: "Invalid lead identifier." });
-      return;
-    }
-    const parsed = leadUpdateSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: "Invalid follow-up update payload." });
-      return;
-    }
-    const snap = await getAllDataSnapshot();
-    const prev = snap.leadOverrides.find((o) => o.caseKey === caseKey);
-    const now = (/* @__PURE__ */ new Date()).toISOString();
-    const updatedBy = parsed.data.updatedBy?.trim() || "MIS Operator";
-    const override = {
-      caseKey,
-      followUpStatus: parsed.data.followUpStatus,
-      notes: parsed.data.notes.trim(),
-      updatedBy,
-      updatedAt: now
-    };
-    const audit = {
-      id: `AUD-${crypto2.randomBytes(6).toString("hex")}`,
-      caseKey,
-      phoneNormalized: parsed.data.phoneNormalized ?? caseKey.split("::")[0] ?? "",
-      action: prev ? "Updated Follow-Up" : "Created Follow-Up",
-      previousStatus: prev?.followUpStatus ?? null,
-      newStatus: override.followUpStatus,
-      previousNotes: prev?.notes ?? null,
-      newNotes: override.notes,
-      updatedBy,
-      createdAt: now
-    };
-    const saved = await saveLeadOverrideWithAudit(override, audit);
-    res.json(saved);
-  } catch (err) {
-    next(err);
-  }
-});
-app.get("/api/call-records", async (req, res, next) => {
-  try {
-    const filters = parseFilters(req.query);
-    const snap = await getAllDataSnapshot();
-    let filtered = filterRecords(snap.callRecords, filters);
-    const dir = filters.sortDir === "asc" ? 1 : -1;
-    filtered = [...filtered].sort((a, b) => {
-      switch (filters.sortBy) {
-        case "durationSeconds":
-          return (a.durationSeconds - b.durationSeconds) * dir;
-        case "agent":
-          return (a.agentCanonical ?? a.agentRaw).localeCompare(b.agentCanonical ?? b.agentRaw) * dir;
-        case "status":
-          return a.status.localeCompare(b.status) * dir;
-        case "department":
-          return a.department.localeCompare(b.department) * dir;
-        case "phone":
-          return a.phoneNormalized.localeCompare(b.phoneNormalized) * dir;
-        default:
-          return (Date.parse(a.timestampIso) - Date.parse(b.timestampIso)) * dir;
-      }
-    });
-    const total = filtered.length;
-    const page = filters.page ?? 1;
-    const pageSize = filters.pageSize ?? 25;
-    const offset = (page - 1) * pageSize;
-    res.json({
-      items: filtered.slice(offset, offset + pageSize).map((r) => {
-        const p = toIstParts(r.timestampIso);
-        return {
-          ...r,
-          billableSeconds: r.billableSeconds ?? r.durationSeconds,
-          pulseCount: r.pulseCount ?? (r.durationSeconds > 0 ? Math.ceil(r.durationSeconds / 60) : 0),
-          dateIst: p.displayDate,
-          timeIst: p.displayTime
-        };
-      }),
-      total,
-      page,
-      pageSize,
-      totalPages: Math.max(1, Math.ceil(total / pageSize))
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-app.get("/api/imports", async (_req, res, next) => {
-  try {
-    const snap = await getAllDataSnapshot();
-    res.json({ items: snap.importBatches });
-  } catch (err) {
-    next(err);
-  }
-});
-app.post("/api/imports/reprocess", writeLimiter, async (_req, res, next) => {
-  try {
-    const snap = await getAllDataSnapshot();
-    const { cases } = buildAllMissedCallCases(
-      snap.callRecords,
-      snap.settings,
-      snap.leadOverrides,
-      Date.now(),
-      snap.agentMappings
-    );
-    res.json({ ok: true, reprocessedCases: cases.length, totalRecords: snap.callRecords.length });
-  } catch (err) {
-    next(err);
-  }
-});
-app.post("/api/imports/preview", writeLimiter, upload.single("file"), async (req, res, next) => {
-  try {
-    if (!req.file) {
-      res.status(400).json({ error: "Please select a CSV or Excel file to upload." });
-      return;
-    }
-    const sheet = parseUploadedBuffer(req.file.buffer, req.file.originalname);
-    const snap = await getAllDataSnapshot();
-    const existingUids = new Set(snap.callRecords.map((r) => r.uid));
-    const dryRun = buildRecordsFromParsedRows(
-      sheet.rows,
-      sheet.detectedType,
-      sheet.suggestedMapping,
-      "preview",
-      snap.agentMappings,
-      existingUids
-    );
-    res.json({
-      fileName: req.file.originalname,
-      format: sheet.format,
-      detectedType: sheet.detectedType,
-      headers: sheet.headers,
-      totalRows: sheet.rows.length,
-      previewRows: sheet.rows.slice(0, 12),
-      suggestedMapping: sheet.suggestedMapping,
-      validationPreview: {
-        validRows: dryRun.records.length,
-        duplicateRows: dryRun.duplicateInFileOrDb,
-        invalidRows: dryRun.invalidRows,
-        failedRows: dryRun.failedRows,
-        unmappedAgents: dryRun.unmappedAgents,
-        validationErrors: dryRun.validationErrors
-      }
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-app.post("/api/imports/confirm", writeLimiter, upload.single("file"), async (req, res, next) => {
-  try {
-    if (!req.file) {
-      res.status(400).json({ error: "Uploaded file is required to confirm import." });
-      return;
-    }
-    const fileTypeRaw = typeof req.body.fileType === "string" ? req.body.fileType : "";
-    const mappingRaw = typeof req.body.mapping === "string" ? req.body.mapping : "{}";
-    let mapping = {};
+  });
+  app.get("/api/export/overview-table/:table", async (req, res, next) => {
     try {
-      const parsed = JSON.parse(mappingRaw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === "string") mapping[k] = v;
-        }
-      }
-    } catch {
-      res.status(400).json({ error: "Invalid column mapping format." });
-      return;
-    }
-    const sheet = parseUploadedBuffer(req.file.buffer, req.file.originalname);
-    const fileType = fileTypeRaw === "missed_call_details" || fileTypeRaw === "call_records" ? fileTypeRaw : sheet.detectedType;
-    const snap = await getAllDataSnapshot();
-    const existingUids = new Set(snap.callRecords.map((r) => r.uid));
-    const batchId = `IMP-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`;
-    const built = buildRecordsFromParsedRows(
-      sheet.rows,
-      fileType,
-      mapping,
-      batchId,
-      snap.agentMappings,
-      existingUids
-    );
-    const batch = {
-      id: batchId,
-      fileName: req.file.originalname.slice(0, 200),
-      fileType,
-      format: sheet.format,
-      totalRows: sheet.rows.length,
-      importedRows: 0,
-      duplicateRows: built.duplicateInFileOrDb,
-      invalidRows: built.invalidRows,
-      failedRows: built.failedRows,
-      unmappedAgents: built.unmappedAgents,
-      columnMapping: mapping,
-      notes: "",
-      createdAt: (/* @__PURE__ */ new Date()).toISOString()
-    };
-    const result = await insertCallRecordsIdempotent(batch, built.records);
-    res.status(201).json({
-      batch: {
-        ...batch,
-        importedRows: result.imported,
-        duplicateRows: built.duplicateInFileOrDb + result.duplicates
-      },
-      summary: {
-        totalRows: sheet.rows.length,
-        importedRows: result.imported,
-        duplicateRows: built.duplicateInFileOrDb + result.duplicates,
-        invalidRows: built.invalidRows,
-        failedRows: built.failedRows,
-        unmappedAgents: built.unmappedAgents,
-        validationErrors: built.validationErrors
-      }
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-var agentMappingSchema = z.object({
-  rawName: z.string().min(1).max(120),
-  canonicalAgent: z.enum(APPROVED_AGENTS)
-});
-app.post("/api/mappings", writeLimiter, async (req, res, next) => {
-  try {
-    const parsed = agentMappingSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: "Select one of the 21 approved agents to map." });
-      return;
-    }
-    await saveAgentMapping(parsed.data.rawName, parsed.data.canonicalAgent);
-    res.json({ ok: true, rawName: parsed.data.rawName, canonicalAgent: parsed.data.canonicalAgent });
-  } catch (err) {
-    next(err);
-  }
-});
-app.get("/api/settings", async (_req, res, next) => {
-  try {
-    const snap = await getAllDataSnapshot();
-    res.json(snap.settings);
-  } catch (err) {
-    next(err);
-  }
-});
-var settingsSchema = z.object({
-  slaThresholdMinutes: z.number().int().min(1).max(1440),
-  observationWindowHours: z.number().int().min(1).max(720),
-  minSampleForRanking: z.number().int().min(1).max(500),
-  defaultDateRange: z.string().min(1).max(32).optional(),
-  retentionDays: z.number().int().min(30).max(3650).optional(),
-  departments: z.array(z.string().min(1).max(40)).min(1).max(30),
-  scoreWeights: z.object({
-    recoveryRate: z.number().min(0).max(100),
-    slaCompliance: z.number().min(0).max(100),
-    fastRecovery: z.number().min(0).max(100),
-    lowLostRate: z.number().min(0).max(100)
-  }).optional()
-});
-app.put("/api/settings", writeLimiter, async (req, res, next) => {
-  try {
-    const parsed = settingsSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: "Invalid settings values provided." });
-      return;
-    }
-    const updated = await updateSettings(parsed.data);
-    res.json(updated);
-  } catch (err) {
-    next(err);
-  }
-});
-app.post("/api/sample-data", writeLimiter, async (_req, res, next) => {
-  try {
-    const { batch, records } = generateSampleDataset();
-    const result = await insertCallRecordsIdempotent(batch, records);
-    res.status(201).json({
-      imported: result.imported,
-      duplicates: result.duplicates,
-      totalRows: records.length
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-app.delete("/api/data", writeLimiter, async (_req, res, next) => {
-  try {
-    await clearAllData();
-    res.json({ ok: true });
-  } catch (err) {
-    next(err);
-  }
-});
-app.get("/api/export/:report", async (req, res, next) => {
-  try {
-    const report = req.params.report;
-    const format = req.query.format === "xlsx" ? "xlsx" : "csv";
-    const filters = parseFilters(req.query);
-    const snap = await getAllDataSnapshot();
-    const dashboard = buildDashboardPayload(
-      snap.callRecords,
-      snap.importBatches,
-      snap.leadOverrides,
-      snap.agentMappings,
-      snap.settings,
-      filters
-    );
-    const { cases: allCases } = buildAllMissedCallCases(
-      snap.callRecords,
-      snap.settings,
-      snap.leadOverrides,
-      Date.now(),
-      snap.agentMappings
-    );
-    const cases = filterCases(allCases, filters);
-    switch (report) {
-      case "overall-summary": {
-        const er = dashboard.dataQuality.eventReconciliation;
-        const rr = dashboard.dataQuality.recoveryReconciliation;
-        const cm = dashboard.coreMetrics;
+      const table = req.params.table;
+      const format = req.query.format === "xlsx" ? "xlsx" : "csv";
+      const filters = parseFilters(req.query);
+      const snap = await getAllDataSnapshot();
+      const central = buildCentralDashboardPayload(
+        snap.callRecords,
+        snap.importBatches,
+        snap.agentMappings,
+        snap.settings,
+        filters
+      );
+      if (table === "overall-day") {
         const rows = [
-          { Section: "Reporting", Metric: "Reporting Period", Value: dashboard.activePeriodLabel },
-          { Section: "Core Separate Metrics", Metric: "Total Incoming Missed Events", Value: cm.totalIncomingMissedEvents },
-          { Section: "Core Separate Metrics", Metric: "Total Outgoing Failed Attempts", Value: cm.totalOutgoingFailedAttempts },
-          { Section: "Core Separate Metrics", Metric: "Unique Missed Customers", Value: cm.uniqueMissedCustomers },
-          { Section: "Core Separate Metrics", Metric: "Successfully Connected Unique Customers", Value: cm.successfullyConnectedUniqueCustomers },
-          { Section: "Core Separate Metrics", Metric: "Lost Unique Customers", Value: cm.lostUniqueCustomers },
-          { Section: "Core Separate Metrics", Metric: "Pending Verification Customers", Value: cm.pendingVerificationCustomers },
-          { Section: "Core Separate Metrics", Metric: "Total Callback Attempts", Value: cm.totalCallbackAttempts },
-          { Section: "Core Separate Metrics", Metric: "Total Missed Events Before Recovery", Value: cm.totalMissedEventsBeforeRecovery },
-          { Section: "Event Activity", Metric: "Total Call Events (All Legs)", Value: er.totalCallEvents },
-          { Section: "Event Activity", Metric: "Sum of Agent Call Events", Value: er.sumAgentCallEvents },
-          { Section: "Event Activity", Metric: "Incoming Received Events", Value: er.incomingReceivedEvents },
-          { Section: "Event Activity", Metric: "Outgoing Connected Events", Value: er.outgoingConnectedEvents },
-          { Section: "Event Activity", Metric: "Outgoing Unsuccessful Events", Value: er.outgoingUnsuccessfulEvents },
-          { Section: "Event Reconciliation", Metric: "Event Reconciliation Passed", Value: er.passed ? "YES" : "NO" },
-          { Section: "Recovery Cases", Metric: "Unique Missed Cases", Value: rr.uniqueMissedCases },
-          { Section: "Recovery Cases", Metric: "Unique Recovered Cases", Value: rr.uniqueRecoveredCases },
-          { Section: "Recovery Cases", Metric: "Unique Lost Cases", Value: rr.uniqueLostCases },
-          { Section: "Recovery Cases", Metric: "Pending Verification Cases", Value: rr.pendingVerificationCases },
-          { Section: "Recovery Cases", Metric: "Customer Recovery Rate (%)", Value: cm.uniqueCustomerRecoveryRate },
-          { Section: "Recovery Cases", Metric: "Customer Lost Rate (%)", Value: cm.uniqueCustomerLostRate },
-          { Section: "Recovery Cases", Metric: "Average Recovery Time (min)", Value: dashboard.kpis.avgRecoveryTime.value },
-          { Section: "Recovery Cases", Metric: "Median Recovery Time (min)", Value: dashboard.kpis.medianRecoveryTime.value },
-          { Section: "Recovery Cases", Metric: "SLA Threshold (min)", Value: dashboard.settings.slaThresholdMinutes },
-          { Section: "Recovery Cases", Metric: "SLA Achievement (%)", Value: dashboard.kpis.slaAchievement.rate ?? 0 },
-          { Section: "Recovery Reconciliation", Metric: "Recovery Reconciliation Passed", Value: rr.passed ? "YES" : "NO" }
+          ...central.overallDay.map((d) => ({
+            Date: d.dateLabel,
+            "Total Incoming Calls": d.totalIncomingCalls,
+            "Total Missed Calls": d.totalMissedCalls,
+            "Missed Percentage": d.missedPercentage === null ? "N/A" : `${d.missedPercentage.toFixed(1)}%`,
+            "Average Recovery Time": formatAvgDuration(d.avgRecoverySeconds)
+          })),
+          {
+            Date: central.overallTotal.label,
+            "Total Incoming Calls": central.overallTotal.totalIncomingCalls,
+            "Total Missed Calls": central.overallTotal.totalMissedCalls,
+            "Missed Percentage": central.overallTotal.missedPercentage === null ? "N/A" : `${central.overallTotal.missedPercentage.toFixed(1)}%`,
+            "Average Recovery Time": formatAvgDuration(central.overallTotal.avgRecoverySeconds)
+          }
         ];
-        sendTabularExport(res, rows, "pulseline_overall_summary", format, "Overall Summary");
+        sendTabularExport(res, rows, "pulseline_overall_day_performance", format, "Overall Day");
         return;
       }
-      case "agent-performance": {
+      if (table === "overall-hour") {
         const rows = [
-          ...dashboard.agentPerformance,
-          dashboard.teamTotal
-        ].map((r) => ({
-          "Agent Name": r.agentName,
-          Extension: r.extension || "",
-          Roster: r.agentName === "TEAM TOTAL" ? "ALL ATTRIBUTED" : r.isApprovedRoster ? "Approved 21" : "Non-Roster",
-          "Total Call Events": r.totalCalls,
-          "Incoming Missed Events": r.incomingMissedEvents,
-          "Incoming Received Events": r.incomingReceivedEvents,
-          "Outgoing Connected Events": r.outgoingConnectedEvents,
-          "Outgoing Unsuccessful Events": r.outgoingUnsuccessfulEvents,
-          "Unique Missed Cases Assigned": r.totalMissedCalls,
-          "Unique Missed Cases Recovered (Connecting Agent)": r.uniqueCasesRecovered,
-          "Assigned Cases Recovered (Self or Peer)": r.assignedCasesRecovered,
-          "Recovery Rate (%)": r.recoveryRate,
-          "Lost Leads": r.lostLeads,
-          "Pending Verification": r.pendingRecovery,
-          "SLA Breached": r.slaBreachedCount,
-          "Connected Within 5 Min (0-5m)": r.ex5,
-          "Connected Within 10 Min (>5-10m)": r.ex10,
-          "Connected Within 15 Min (>10-15m)": r.ex15,
-          "Connected Within 20 Min (>15-20m)": r.ex20,
-          "Connected Within 25 Min (>20-25m)": r.ex25,
-          "Connected Within 30 Min (>25-30m)": r.ex30,
-          "Connected Within 60 Min (>30-60m)": r.ex60,
-          "Connected After 60 Min": r.exAfter60
-        }));
-        sendTabularExport(res, rows, "pulseline_agent_performance", format, "Agent Performance");
+          ...central.overallHour.map((h) => ({
+            Hour: h.hourRangeLabel,
+            "Total Incoming Calls": h.totalIncomingCalls,
+            "Total Missed Calls": h.totalMissedCalls,
+            "Missed Percentage": h.missedPercentage === null ? "N/A" : `${h.missedPercentage.toFixed(1)}%`,
+            "Average Recovery Time": formatAvgDuration(h.avgRecoverySeconds)
+          })),
+          {
+            Hour: central.overallTotal.label,
+            "Total Incoming Calls": central.overallTotal.totalIncomingCalls,
+            "Total Missed Calls": central.overallTotal.totalMissedCalls,
+            "Missed Percentage": central.overallTotal.missedPercentage === null ? "N/A" : `${central.overallTotal.missedPercentage.toFixed(1)}%`,
+            "Average Recovery Time": formatAvgDuration(central.overallTotal.avgRecoverySeconds)
+          }
+        ];
+        sendTabularExport(res, rows, "pulseline_overall_hour_performance", format, "Overall Hour");
         return;
       }
-      case "missed-calls":
-      case "lost-leads":
-      case "callback-management": {
-        const subset = report === "lost-leads" ? cases.filter((c) => c.classification === "Lost") : cases;
-        const rows = subset.map((c) => ({
-          "Missed Call Date": c.missedCallDate,
-          "Missed Call Time": c.missedCallTime,
+      if (table === "agents") {
+        const rows = [...central.agentReconciliationRows, central.agentReconciliationTotal].map((a) => ({
+          "Agent Name": a.agentName,
+          "Total Call Events": a.totalCallEvents,
+          "Total Unique Customers": a.totalUniqueCustomers,
+          "Event-wise Missed Calls": a.eventWiseMissedCalls,
+          "Actual Unique Missed Customers": a.actualUniqueMissedCustomers,
+          "Recovered Unique Customers": a.recoveredUniqueCustomers,
+          "Lost Unique Customers": a.lostUniqueCustomers,
+          "Recovery Time": formatAvgDuration(a.avgRecoverySeconds)
+        }));
+        sendTabularExport(res, rows, "pulseline_agent_reconciliation", format, "Agent Reconciliation");
+        return;
+      }
+      if (table === "comparison") {
+        const rows = central.comparisonRows.map((c) => ({
+          Metric: c.metric,
+          "Event-wise": c.eventWise,
+          "Actual Unique": c.actualUnique,
+          Note: c.note
+        }));
+        sendTabularExport(res, rows, "pulseline_event_vs_unique", format, "Comparison");
+        return;
+      }
+      res.status(404).json({ error: "Unknown overview export table." });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/drilldown", async (req, res, next) => {
+    try {
+      const params = parseDrilldownParams(req.query);
+      if (!params) {
+        res.status(400).json({ error: "Invalid drilldown type requested." });
+        return;
+      }
+      const filters = parseFilters(req.query);
+      const snap = await getAllDataSnapshot();
+      const payload = buildDrilldownPayload(
+        snap.callRecords,
+        snap.leadOverrides,
+        snap.agentMappings,
+        snap.settings,
+        filters,
+        params.kind,
+        { maxMinutes: params.maxMinutes, above60: params.above60, hour: params.hour }
+      );
+      res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/export/drilldown", async (req, res, next) => {
+    try {
+      const params = parseDrilldownParams(req.query);
+      if (!params) {
+        res.status(400).json({ error: "Invalid drilldown export type requested." });
+        return;
+      }
+      const format = req.query.format === "xlsx" ? "xlsx" : "csv";
+      const filters = parseFilters(req.query);
+      const snap = await getAllDataSnapshot();
+      const payload = buildDrilldownPayload(
+        snap.callRecords,
+        snap.leadOverrides,
+        snap.agentMappings,
+        snap.settings,
+        filters,
+        params.kind,
+        { maxMinutes: params.maxMinutes, above60: params.above60, hour: params.hour }
+      );
+      let rows = [];
+      if (payload.rowType === "missed_events") {
+        rows = payload.missedEvents.map((m) => ({
+          Date: m.dateIst,
+          Time: m.timeIst,
+          Hour: m.hourRangeLabel,
+          "Phone Number": m.phoneDisplay,
+          "Contact Name": m.contactName,
+          Agent: m.agentName,
+          Extension: m.extension,
+          Department: m.department,
+          "Call Event": m.callEvent,
+          "Row Status": m.rowStatus,
+          "Leg Status": m.legStatus,
+          "Multi-Leg Rollover": m.isMultiLegRollover ? "Yes" : "No",
+          Note: m.note
+        }));
+      } else if (payload.rowType === "customers") {
+        rows = payload.customers.map((c) => ({
           "Phone Number": c.phoneDisplay,
+          "Contact Name": c.contactName,
+          "Total Missed Events": c.totalMissedEvents,
+          "Total Connected Events": c.totalConnectedEvents ?? 0,
+          "Missed Events Before Recovery": c.missedEventsBeforeRecovery,
+          "Callback Attempts": c.callbackAttempts,
+          "First Call Date": c.firstMissedLabel,
+          "Last Call Date": c.lastMissedLabel,
+          "Lead Owner": c.assignedAgent,
+          "Connected By": c.connectedBy ?? "",
+          "Recovery Status": c.status,
+          "Recovery Time (min)": c.recoveryMinutes ?? ""
+        }));
+      } else if (payload.rowType === "outgoing_attempts") {
+        rows = payload.outgoingAttempts.map((o) => ({
+          Date: o.dateIst,
+          Time: o.timeIst,
+          "Phone Number": o.phoneDisplay,
+          "Contact Name": o.contactName,
+          Agent: o.agentName,
+          Extension: o.extension,
+          Department: o.department,
+          Event: o.event,
+          Status: o.status,
+          "Duration (sec)": o.durationSeconds,
+          "Linked to Missed Case": o.matchedToMissedCase ? "Yes" : "No",
+          Note: o.note
+        }));
+      } else {
+        rows = payload.cases.map((c) => ({
+          "Phone Number": c.phoneDisplay,
+          "Contact Name": c.contactName,
+          "First Missed Date": c.missedCallDate,
+          "First Missed Time": c.missedCallTime,
+          "Associated Missed Events": 1 + c.repeatMissedCalls,
           "Lead Owner": c.leadOwner,
-          "Missed By": c.missedBy,
-          "First Callback Date": c.firstCallbackDate ?? "",
-          "First Callback Time": c.firstCallbackTime ?? "",
-          "Last Callback Date": c.lastCallbackDate ?? "",
+          "Callback Attempts": c.callbackAttempts,
           "Connected Status": c.connectedStatus,
+          "Connected Date": c.connectedDate ?? "",
+          "Connected Time": c.connectedTime ?? "",
           "Connected By": c.connectedBy ?? "",
           "Recovery Time (min)": c.recoveryMinutes ?? "",
-          "Recovery Bucket": c.exclusiveBucket,
+          Bucket: c.exclusiveBucket,
+          Classification: c.classification,
           "SLA Status": c.slaStatus,
-          "Ageing Category": c.ageingCategory,
-          "Callback Attempts": c.callbackAttempts,
-          "Repeat Missed Calls": c.repeatMissedCalls,
-          "Lead Classification": c.classification,
-          "Follow-Up Status": c.followUpStatus,
           Notes: c.notes
         }));
-        sendTabularExport(res, rows, `pulseline_${report}`, format, report.replace(/-/g, " "));
+      }
+      const slug = params.kind === "hourly_missed" ? `pulseline_missed_hour_${String(params.hour ?? 0).padStart(2, "0")}` : params.kind === "recovery_bucket" ? `pulseline_recovery_${params.above60 ? "above_60m" : `within_${params.maxMinutes ?? 60}m`}` : `pulseline_${params.kind}`;
+      sendTabularExport(res, rows, slug, format, payload.title.slice(0, 31));
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/missed-calls", async (req, res, next) => {
+    try {
+      const filters = parseFilters(req.query);
+      const snap = await getAllDataSnapshot();
+      const { cases: allCases } = buildAllMissedCallCases(
+        snap.callRecords,
+        snap.settings,
+        snap.leadOverrides,
+        Date.now(),
+        snap.agentMappings
+      );
+      let filtered = filterCases(allCases, filters);
+      const dir = filters.sortDir === "asc" ? 1 : -1;
+      filtered = [...filtered].sort((a, b) => {
+        switch (filters.sortBy) {
+          case "recoveryMinutes":
+            return ((a.recoveryMinutes ?? 999999) - (b.recoveryMinutes ?? 999999)) * dir;
+          case "callbackAttempts":
+            return (a.callbackAttempts - b.callbackAttempts) * dir;
+          case "repeatMissedCalls":
+            return (a.repeatMissedCalls - b.repeatMissedCalls) * dir;
+          case "leadOwner":
+            return a.leadOwner.localeCompare(b.leadOwner) * dir;
+          case "classification":
+            return a.classification.localeCompare(b.classification) * dir;
+          case "phoneDisplay":
+            return a.phoneNormalized.localeCompare(b.phoneNormalized) * dir;
+          case "elapsedMinutes":
+            return (a.elapsedMinutes - b.elapsedMinutes) * dir;
+          default:
+            return (Date.parse(a.missedCallIso) - Date.parse(b.missedCallIso)) * dir;
+        }
+      });
+      const total = filtered.length;
+      const page = filters.page ?? 1;
+      const pageSize = filters.pageSize ?? 25;
+      const offset = (page - 1) * pageSize;
+      res.json({
+        items: filtered.slice(offset, offset + pageSize),
+        total,
+        page,
+        pageSize,
+        totalPages: Math.max(1, Math.ceil(total / pageSize)),
+        summary: {
+          totalMissed: allCases.length,
+          filteredTotal: total,
+          recovered: filtered.filter((c) => c.classification === "Recovered").length,
+          lost: filtered.filter((c) => c.classification === "Lost").length,
+          pending: filtered.filter((c) => c.classification === "Pending").length,
+          repeatCases: filtered.filter((c) => c.repeatMissedCalls > 0).length
+        }
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/callbacks", async (req, res, next) => {
+    try {
+      const filters = parseFilters(req.query);
+      const category = typeof req.query.category === "string" ? req.query.category : "awaiting_callback";
+      const ageing = typeof req.query.ageing === "string" ? req.query.ageing : "ALL";
+      const snap = await getAllDataSnapshot();
+      const { cases: allCases } = buildAllMissedCallCases(
+        snap.callRecords,
+        snap.settings,
+        snap.leadOverrides,
+        Date.now(),
+        snap.agentMappings
+      );
+      let filtered = filterCases(allCases, filters);
+      if (category === "awaiting_callback") {
+        filtered = filtered.filter((c) => c.classification !== "Recovered" && c.callbackAttempts === 0);
+      } else if (category === "attempted_not_connected") {
+        filtered = filtered.filter((c) => c.classification !== "Recovered" && c.callbackAttempts > 0);
+      } else if (category === "sla_breached") {
+        filtered = filtered.filter((c) => c.slaBreached);
+      } else if (category === "recovered") {
+        filtered = filtered.filter((c) => c.classification === "Recovered");
+      } else if (category === "lost") {
+        filtered = filtered.filter((c) => c.classification === "Lost");
+      } else if (category === "repeat_customer") {
+        filtered = filtered.filter((c) => c.repeatMissedCalls > 0);
+      }
+      if (ageing && ageing !== "ALL") {
+        filtered = filtered.filter((c) => c.ageingCategory === ageing);
+      }
+      filtered.sort((a, b) => b.elapsedMinutes - a.elapsedMinutes);
+      const total = filtered.length;
+      const page = filters.page ?? 1;
+      const pageSize = filters.pageSize ?? 25;
+      const offset = (page - 1) * pageSize;
+      res.json({
+        items: filtered.slice(offset, offset + pageSize),
+        total,
+        page,
+        pageSize,
+        totalPages: Math.max(1, Math.ceil(total / pageSize))
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/leads/audit", async (_req, res, next) => {
+    try {
+      const snap = await getAllDataSnapshot();
+      res.json({ items: snap.leadAuditLog });
+    } catch (err) {
+      next(err);
+    }
+  });
+  const leadUpdateSchema = z.object({
+    followUpStatus: z.enum(FOLLOW_UP_STATUSES),
+    notes: z.string().max(2e3),
+    updatedBy: z.string().min(1).max(80).optional(),
+    phoneNormalized: z.string().max(24).optional()
+  });
+  app.patch("/api/leads/:caseKey", writeLimiter, requireAdmin, async (req, res, next) => {
+    try {
+      const caseKey = decodeURIComponent(req.params.caseKey);
+      if (!caseKey || caseKey.length > 180) {
+        res.status(400).json({ error: "Invalid lead identifier." });
         return;
       }
-      case "recovery-analysis": {
-        const rows = dashboard.exclusiveBuckets.map((b) => ({
-          "Exclusive Bucket": b.bucket,
-          Count: b.count,
-          "Share (%)": b.percentage
-        }));
-        sendTabularExport(res, rows, "pulseline_recovery_analysis", format, "Recovery Time");
+      const parsed = leadUpdateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "Invalid follow-up update payload." });
         return;
       }
-      case "sla-performance": {
-        const rows = dashboard.sla.breaches.map((b) => ({
-          "Phone Number": b.phoneDisplay,
-          "Missed Date": b.missedCallDate,
-          "Missed Time": b.missedCallTime,
-          "Lead Owner": b.leadOwner,
-          "Elapsed / Recovery (min)": b.recoveryMinutes ?? b.elapsedMinutes,
-          "SLA Status": b.slaStatus,
-          "Last Callback": b.lastCallbackDate ? `${b.lastCallbackDate} ${b.lastCallbackTime}` : "",
-          Classification: b.classification
-        }));
-        sendTabularExport(res, rows, "pulseline_sla_performance", format, "SLA Report");
-        return;
-      }
-      case "repeat-callers": {
-        const rows = dashboard.repeatCallers.map((r) => ({
-          "Phone Number": r.phoneDisplay,
-          "Total Missed Events": r.totalMissedCalls,
-          Category: r.category,
-          "First Missed": r.firstMissedLabel,
-          "Latest Missed": r.lastMissedLabel,
-          "Callback Attempts": r.totalCallbackAttempts,
-          "Successful Connections": r.successfulConnections,
-          "Assigned Agent": r.assignedAgent,
-          "Current Status": r.currentStatus
-        }));
-        sendTabularExport(res, rows, "pulseline_repeat_callers", format, "Repeat Callers");
-        return;
-      }
-      case "data-quality": {
-        const q = dashboard.dataQuality;
-        const er = q.eventReconciliation;
-        const rr = q.recoveryReconciliation;
-        const rows = [
-          { Category: "Event Reconciliation", Check: "Total Call Events (Period)", Value: er.totalCallEvents },
-          { Category: "Event Reconciliation", Check: "Sum of Agent Call Events", Value: er.sumAgentCallEvents },
-          { Category: "Event Reconciliation", Check: "Total Missed Events (Period)", Value: er.totalMissedEvents },
-          { Category: "Event Reconciliation", Check: "Sum of Agent Missed Events", Value: er.sumAgentMissedEvents },
-          { Category: "Event Reconciliation", Check: "Incoming Received Events", Value: er.incomingReceivedEvents },
-          { Category: "Event Reconciliation", Check: "Outgoing Connected Events", Value: er.outgoingConnectedEvents },
-          { Category: "Event Reconciliation", Check: "Outgoing Unsuccessful Events", Value: er.outgoingUnsuccessfulEvents },
-          { Category: "Event Reconciliation", Check: "Event Reconciliation Passed", Value: er.passed ? "YES" : "NO" },
-          { Category: "Recovery Reconciliation", Check: "Unique Missed Cases (Period)", Value: rr.uniqueMissedCases },
-          { Category: "Recovery Reconciliation", Check: "Unique Recovered Cases", Value: rr.uniqueRecoveredCases },
-          { Category: "Recovery Reconciliation", Check: "Unique Lost Cases", Value: rr.uniqueLostCases },
-          { Category: "Recovery Reconciliation", Check: "Pending Verification Cases", Value: rr.pendingVerificationCases },
-          { Category: "Recovery Reconciliation", Check: "Sum of Assigned Cases Across Agents", Value: rr.sumAgentAssignedCases },
-          { Category: "Recovery Reconciliation", Check: "Sum of Credited Recoveries Across Agents", Value: rr.sumAgentCreditedRecoveries },
-          { Category: "Recovery Reconciliation", Check: "Recovery Reconciliation Passed", Value: rr.passed ? "YES" : "NO" },
-          { Category: "Data Integrity", Check: "Total Raw Call Records (All Time)", Value: q.totalCallRecords },
-          { Category: "Data Integrity", Check: "Unmatched Callbacks", Value: q.unmatchedCallbacks },
-          { Category: "Data Integrity", Check: "Duplicate Records Prevented", Value: q.duplicatePreventedTotal },
-          { Category: "Data Integrity", Check: "Non-Roster Agent Names (Attributed)", Value: q.unmappedAgents.length },
-          { Category: "Data Integrity", Check: "Invalid Phone Numbers", Value: q.invalidPhoneCount },
-          { Category: "Data Integrity", Check: "Missing Timestamps", Value: q.missingTimestampCount },
-          { Category: "Data Integrity", Check: "Exclusive Bucket Sum Passed", Value: q.exclusiveSumPassed ? "YES" : "NO" }
-        ];
-        sendTabularExport(res, rows, "pulseline_data_quality", format, "Data Quality");
-        return;
-      }
-      case "daily-historical": {
-        const rows = dashboard.historical.daily.map((d) => ({
-          Date: d.label,
-          "Total Calls": d.totalCalls,
-          "Total Missed Calls": d.totalMissedCalls,
-          "Successfully Connected": d.successfullyConnected,
-          "Lost Leads": d.lostLeads,
-          "Pending Verification": d.pendingVerification,
-          "Recovery Rate (%)": d.recoveryRate,
-          "Avg Recovery Time (min)": d.avgRecoveryMinutes ?? "",
-          "SLA Compliance (%)": d.slaCompliancePct
-        }));
-        sendTabularExport(res, rows, "pulseline_daily_historical", format, "Daily Report");
-        return;
-      }
-      case "call-records": {
-        const records = filterRecords(snap.callRecords, filters).slice(0, 2e4);
-        const rows = records.map((r) => {
+      const snap = await getAllDataSnapshot();
+      const prev = snap.leadOverrides.find((o) => o.caseKey === caseKey);
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const updatedBy = parsed.data.updatedBy?.trim() || "MIS Operator";
+      const override = {
+        caseKey,
+        followUpStatus: parsed.data.followUpStatus,
+        notes: parsed.data.notes.trim(),
+        updatedBy,
+        updatedAt: now
+      };
+      const audit = {
+        id: `AUD-${crypto2.randomBytes(6).toString("hex")}`,
+        caseKey,
+        phoneNormalized: parsed.data.phoneNormalized ?? caseKey.split("::")[0] ?? "",
+        action: prev ? "Updated Follow-Up" : "Created Follow-Up",
+        previousStatus: prev?.followUpStatus ?? null,
+        newStatus: override.followUpStatus,
+        previousNotes: prev?.notes ?? null,
+        newNotes: override.notes,
+        updatedBy,
+        createdAt: now
+      };
+      const saved = await saveLeadOverrideWithAudit(override, audit);
+      res.json(saved);
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/call-records", async (req, res, next) => {
+    try {
+      const filters = parseFilters(req.query);
+      const snap = await getAllDataSnapshot();
+      let filtered = filterRecords(snap.callRecords, filters);
+      const dir = filters.sortDir === "asc" ? 1 : -1;
+      filtered = [...filtered].sort((a, b) => {
+        switch (filters.sortBy) {
+          case "durationSeconds":
+            return (a.durationSeconds - b.durationSeconds) * dir;
+          case "agent":
+            return (a.agentCanonical ?? a.agentRaw).localeCompare(b.agentCanonical ?? b.agentRaw) * dir;
+          case "status":
+            return a.status.localeCompare(b.status) * dir;
+          case "department":
+            return a.department.localeCompare(b.department) * dir;
+          case "phone":
+            return a.phoneNormalized.localeCompare(b.phoneNormalized) * dir;
+          default:
+            return (Date.parse(a.timestampIso) - Date.parse(b.timestampIso)) * dir;
+        }
+      });
+      const total = filtered.length;
+      const page = filters.page ?? 1;
+      const pageSize = filters.pageSize ?? 25;
+      const offset = (page - 1) * pageSize;
+      res.json({
+        items: filtered.slice(offset, offset + pageSize).map((r) => {
           const p = toIstParts(r.timestampIso);
           return {
-            UID: r.uid,
-            Event: r.event,
-            Type: r.callType,
-            Status: r.status,
-            From: r.phoneRaw,
-            Name: r.contactName,
-            Country: r.country,
-            State: r.state,
-            "Duration (sec)": r.durationSeconds,
-            "Billable (sec)": r.billableSeconds ?? r.durationSeconds,
-            Pulse: r.pulseCount ?? (r.durationSeconds > 0 ? Math.ceil(r.durationSeconds / 60) : 0),
-            Date: p.displayDate,
-            Time: p.displayTime,
-            "User Detail": r.userDetail,
-            Agent: r.agentCanonical ?? r.agentRaw,
-            Department: r.department,
-            "Log Source": r.logSource,
-            Note: r.note
+            ...r,
+            billableSeconds: r.billableSeconds ?? r.durationSeconds,
+            pulseCount: r.pulseCount ?? (r.durationSeconds > 0 ? Math.ceil(r.durationSeconds / 60) : 0),
+            dateIst: p.displayDate,
+            timeIst: p.displayTime
           };
-        });
-        sendTabularExport(res, rows, "pulseline_call_records", format, "Call Records");
+        }),
+        total,
+        page,
+        pageSize,
+        totalPages: Math.max(1, Math.ceil(total / pageSize))
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/imports", async (req, res, next) => {
+    try {
+      const pageRaw = Number(req.query.page);
+      const pageSizeRaw = Number(req.query.pageSize);
+      const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1;
+      const pageSize = Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1 && pageSizeRaw <= 100 ? Math.floor(pageSizeRaw) : 25;
+      const result = await getImportBatchesPaginated(page, pageSize);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.delete("/api/imports/:batchId", writeLimiter, requireAdmin, async (req, res, next) => {
+    try {
+      const batchId = decodeURIComponent(req.params.batchId ?? "").trim();
+      if (!batchId || batchId.length > 120) {
+        res.status(400).json({ error: "Invalid import batch ID." });
         return;
       }
-      case "template": {
-        const type = req.query.type === "missed_call_details" ? "missed_call_details" : "call_records";
-        if (type === "missed_call_details") {
+      const result = await deleteImportBatch(batchId);
+      if (!result.deleted) {
+        res.status(404).json({ error: `Import batch "${batchId}" was not found.` });
+        return;
+      }
+      res.json({
+        ok: true,
+        batchId,
+        fileName: result.fileName,
+        deletedRecords: result.deletedRecords
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.post("/api/imports/reprocess", writeLimiter, requireAdmin, async (_req, res, next) => {
+    try {
+      const snap = await getAllDataSnapshot();
+      const { cases } = buildAllMissedCallCases(
+        snap.callRecords,
+        snap.settings,
+        snap.leadOverrides,
+        Date.now(),
+        snap.agentMappings
+      );
+      res.json({ ok: true, reprocessedCases: cases.length, totalRecords: snap.callRecords.length });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.post("/api/imports/preview", writeLimiter, upload.single("file"), async (req, res, next) => {
+    try {
+      if (!req.file) {
+        res.status(400).json({ error: "Please select a CSV or Excel file to upload." });
+        return;
+      }
+      const fileFingerprint = computeFileFingerprint(req.file.buffer);
+      const duplicateBatch = await findBatchByFingerprint(fileFingerprint);
+      const sheet = parseUploadedBuffer(req.file.buffer, req.file.originalname);
+      const snap = await getAllDataSnapshot();
+      const existingUids = new Set(snap.callRecords.map((r) => r.uid));
+      const dryRun = buildRecordsFromParsedRows(
+        sheet.rows,
+        sheet.detectedType,
+        sheet.suggestedMapping,
+        "preview",
+        snap.agentMappings,
+        existingUids
+      );
+      res.json({
+        fileName: req.file.originalname,
+        format: sheet.format,
+        detectedType: sheet.detectedType,
+        headers: sheet.headers,
+        totalRows: sheet.rows.length,
+        fileFingerprint,
+        duplicateFileBatch: duplicateBatch ? {
+          id: duplicateBatch.id,
+          fileName: duplicateBatch.fileName,
+          createdAt: duplicateBatch.createdAt,
+          importedRows: duplicateBatch.importedRows
+        } : null,
+        previewRows: sheet.rows.slice(0, 12),
+        suggestedMapping: sheet.suggestedMapping,
+        validationPreview: {
+          validRows: dryRun.records.length,
+          duplicateRows: dryRun.duplicateInFileOrDb,
+          invalidRows: dryRun.invalidRows,
+          rejectedRows: dryRun.invalidRows,
+          failedRows: dryRun.failedRows,
+          unmappedAgents: dryRun.unmappedAgents,
+          validationErrors: dryRun.validationErrors
+        }
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.post(
+    "/api/imports/confirm",
+    writeLimiter,
+    requireAdmin,
+    upload.single("file"),
+    async (req, res, next) => {
+      try {
+        if (!req.file) {
+          res.status(400).json({ error: "Uploaded file is required to confirm import." });
+          return;
+        }
+        const fileFingerprint = computeFileFingerprint(req.file.buffer);
+        const existingBatch = await findBatchByFingerprint(fileFingerprint);
+        if (existingBatch) {
+          res.status(409).json({
+            error: `Duplicate file detected. This exact file was already uploaded as "${existingBatch.fileName}" (Batch ID: ${existingBatch.id}) on ${new Date(existingBatch.createdAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })} IST.`,
+            duplicateBatch: {
+              id: existingBatch.id,
+              fileName: existingBatch.fileName,
+              createdAt: existingBatch.createdAt
+            }
+          });
+          return;
+        }
+        const fileTypeRaw = typeof req.body.fileType === "string" ? req.body.fileType : "";
+        const mappingRaw = typeof req.body.mapping === "string" ? req.body.mapping : "{}";
+        let mapping = {};
+        try {
+          const parsed = JSON.parse(mappingRaw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            for (const [k, v] of Object.entries(parsed)) {
+              if (typeof v === "string") mapping[k] = v;
+            }
+          }
+        } catch {
+          res.status(400).json({ error: "Invalid column mapping format." });
+          return;
+        }
+        const sheet = parseUploadedBuffer(req.file.buffer, req.file.originalname);
+        const fileType = fileTypeRaw === "missed_call_details" || fileTypeRaw === "call_records" ? fileTypeRaw : sheet.detectedType;
+        const snap = await getAllDataSnapshot();
+        const existingUids = new Set(snap.callRecords.map((r) => r.uid));
+        const batchId = `IMP-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`;
+        const built = buildRecordsFromParsedRows(
+          sheet.rows,
+          fileType,
+          mapping,
+          batchId,
+          snap.agentMappings,
+          existingUids
+        );
+        const batch = {
+          id: batchId,
+          fileName: req.file.originalname.slice(0, 200),
+          fileType,
+          format: sheet.format,
+          totalRows: sheet.rows.length,
+          validRows: built.records.length,
+          importedRows: 0,
+          duplicateRows: built.duplicateInFileOrDb,
+          invalidRows: built.invalidRows,
+          rejectedRows: built.invalidRows,
+          failedRows: built.failedRows,
+          status: "completed",
+          fileFingerprint,
+          unmappedAgents: built.unmappedAgents,
+          columnMapping: mapping,
+          notes: "",
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        };
+        const result = await insertCallRecordsIdempotent(batch, built.records);
+        res.status(201).json({
+          batch: {
+            ...batch,
+            importedRows: result.imported,
+            duplicateRows: built.duplicateInFileOrDb + result.duplicates
+          },
+          summary: {
+            totalRows: sheet.rows.length,
+            validRows: built.records.length,
+            importedRows: result.imported,
+            duplicateRows: built.duplicateInFileOrDb + result.duplicates,
+            invalidRows: built.invalidRows,
+            rejectedRows: built.invalidRows,
+            failedRows: built.failedRows,
+            unmappedAgents: built.unmappedAgents,
+            validationErrors: built.validationErrors
+          }
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+  const agentMappingSchema = z.object({
+    rawName: z.string().min(1).max(120),
+    canonicalAgent: z.enum(APPROVED_AGENTS)
+  });
+  app.post("/api/mappings", writeLimiter, requireAdmin, async (req, res, next) => {
+    try {
+      const parsed = agentMappingSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "Select one of the 21 approved agents to map." });
+        return;
+      }
+      await saveAgentMapping(parsed.data.rawName, parsed.data.canonicalAgent);
+      res.json({ ok: true, rawName: parsed.data.rawName, canonicalAgent: parsed.data.canonicalAgent });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/settings", async (_req, res, next) => {
+    try {
+      const snap = await getAllDataSnapshot();
+      res.json(snap.settings);
+    } catch (err) {
+      next(err);
+    }
+  });
+  const settingsSchema = z.object({
+    slaThresholdMinutes: z.number().int().min(1).max(1440),
+    observationWindowHours: z.number().int().min(1).max(720),
+    minSampleForRanking: z.number().int().min(1).max(500),
+    defaultDateRange: z.string().min(1).max(32).optional(),
+    retentionDays: z.number().int().min(30).max(3650).optional(),
+    departments: z.array(z.string().min(1).max(40)).min(1).max(30),
+    scoreWeights: z.object({
+      recoveryRate: z.number().min(0).max(100),
+      slaCompliance: z.number().min(0).max(100),
+      fastRecovery: z.number().min(0).max(100),
+      lowLostRate: z.number().min(0).max(100)
+    }).optional()
+  });
+  app.put("/api/settings", writeLimiter, requireAdmin, async (req, res, next) => {
+    try {
+      const parsed = settingsSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: "Invalid settings values provided." });
+        return;
+      }
+      const updated = await updateSettings(parsed.data);
+      res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.post("/api/sample-data", writeLimiter, requireAdmin, async (_req, res, next) => {
+    try {
+      const { batch, records } = generateSampleDataset();
+      const result = await insertCallRecordsIdempotent(batch, records);
+      res.status(201).json({
+        imported: result.imported,
+        duplicates: result.duplicates,
+        totalRows: records.length
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.delete("/api/data", writeLimiter, requireAdmin, async (_req, res, next) => {
+    try {
+      await clearAllData();
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+  app.get("/api/export/:report", async (req, res, next) => {
+    try {
+      const report = req.params.report;
+      const format = req.query.format === "xlsx" ? "xlsx" : "csv";
+      const filters = parseFilters(req.query);
+      const snap = await getAllDataSnapshot();
+      const dashboard = buildDashboardPayload(
+        snap.callRecords,
+        snap.importBatches,
+        snap.leadOverrides,
+        snap.agentMappings,
+        snap.settings,
+        filters
+      );
+      const central = buildCentralDashboardPayload(
+        snap.callRecords,
+        snap.importBatches,
+        snap.agentMappings,
+        snap.settings,
+        filters
+      );
+      const { cases: allCases } = buildAllMissedCallCases(
+        snap.callRecords,
+        snap.settings,
+        snap.leadOverrides,
+        Date.now(),
+        snap.agentMappings
+      );
+      const cases = filterCases(allCases, filters);
+      switch (report) {
+        case "overall-summary": {
+          const rows = [
+            ...central.comparisonRows.map((c) => ({
+              Section: "Event-wise vs Actual Unique",
+              Metric: `${c.metric} (Event-wise / Unique)`,
+              Value: `${c.eventWise} / ${c.actualUnique}`
+            })),
+            {
+              Section: "Recovery Analysis",
+              Metric: "Recovery %",
+              Value: central.recoverySummary.recoveryPct ?? "N/A"
+            },
+            {
+              Section: "Recovery Analysis",
+              Metric: "Lost %",
+              Value: central.recoverySummary.lostPct ?? "N/A"
+            },
+            {
+              Section: "Recovery Analysis",
+              Metric: "Average Recovery Time",
+              Value: formatAvgDuration(central.recoverySummary.avgRecoverySeconds)
+            },
+            {
+              Section: "Reconciliation",
+              Metric: "All Reconciliation Checks Passed",
+              Value: central.reconciliationAllPassed ? "YES" : "NO"
+            }
+          ];
+          sendTabularExport(res, rows, "pulseline_overall_summary", format, "Overall Summary");
+          return;
+        }
+        case "recovery-analysis": {
+          const rows = [
+            ...central.recoveryAgentRows,
+            central.recoveryAgentTotal
+          ].map((r) => ({
+            "Agent Name": r.agentName,
+            "Missed Customers Owned": r.missedCustomersOwned,
+            "Recovered (As Missed Owner)": r.recoveredAsMissedOwner,
+            "Recovered (As Recovery Agent)": r.recoveredAsRecoveryAgent,
+            "Avg Recovery Time (Recovery Agent)": formatAvgDuration(
+              r.avgRecoverySecondsAsRecoveryAgent
+            ),
+            "Within 5 Min": r.rec5,
+            "Within 10 Min": r.rec10,
+            "Within 15 Min": r.rec15,
+            "Within 20 Min": r.rec20,
+            "Within 25 Min": r.rec25,
+            "Within 30 Min": r.rec30,
+            "Within 60 Min": r.rec60,
+            "Above 60 Min": r.recAbove60
+          }));
+          sendTabularExport(res, rows, "pulseline_recovery_analysis", format, "Recovery Analysis");
+          return;
+        }
+        case "data-quality": {
+          const rows = [
+            ...central.reconciliationChecks.map((c) => ({
+              Category: "Reconciliation",
+              Check: c.label,
+              Expected: c.expected,
+              Actual: c.actual,
+              Delta: c.delta,
+              Status: c.passed ? "PASS" : "MISMATCH",
+              Detail: c.detail
+            })),
+            ...central.dataQualityDiagnostics.map((d) => ({
+              Category: "Data Quality",
+              Check: d.label,
+              Expected: 0,
+              Actual: d.count,
+              Delta: d.count,
+              Status: d.severity.toUpperCase(),
+              Detail: d.detail
+            }))
+          ];
+          sendTabularExport(res, rows, "pulseline_data_quality", format, "Data Quality");
+          return;
+        }
+        case "agent-performance": {
+          const rows = [...central.agentReconciliationRows, central.agentReconciliationTotal].map((a) => ({
+            "Agent Name": a.agentName,
+            "Total Call Events": a.totalCallEvents,
+            "Total Unique Customers": a.totalUniqueCustomers,
+            "Event-wise Missed Calls": a.eventWiseMissedCalls,
+            "Actual Unique Missed Customers": a.actualUniqueMissedCustomers,
+            "Recovered Unique Customers": a.recoveredUniqueCustomers,
+            "Lost Unique Customers": a.lostUniqueCustomers,
+            "Recovery Time": formatAvgDuration(a.avgRecoverySeconds)
+          }));
+          sendTabularExport(res, rows, "pulseline_agent_performance", format, "Agent Performance");
+          return;
+        }
+        case "missed-calls":
+        case "lost-leads":
+        case "callback-management": {
+          const subset = report === "lost-leads" ? cases.filter((c) => c.classification === "Lost") : cases;
+          const rows = subset.map((c) => ({
+            "Missed Call Date": c.missedCallDate,
+            "Missed Call Time": c.missedCallTime,
+            "Phone Number": c.phoneDisplay,
+            "Lead Owner": c.leadOwner,
+            "Missed By": c.missedBy,
+            "Connected Status": c.connectedStatus,
+            "Connected By": c.connectedBy ?? "",
+            "Recovery Time (min)": c.recoveryMinutes ?? "",
+            "Recovery Bucket": c.exclusiveBucket,
+            "Lead Classification": c.classification,
+            Notes: c.notes
+          }));
+          sendTabularExport(res, rows, `pulseline_${report}`, format, report.replace(/-/g, " "));
+          return;
+        }
+        case "sla-performance": {
+          const rows = dashboard.sla.breaches.map((b) => ({
+            "Phone Number": b.phoneDisplay,
+            "Missed Date": b.missedCallDate,
+            "Missed Time": b.missedCallTime,
+            "Lead Owner": b.leadOwner,
+            "Elapsed / Recovery (min)": b.recoveryMinutes ?? b.elapsedMinutes,
+            "SLA Status": b.slaStatus,
+            Classification: b.classification
+          }));
+          sendTabularExport(res, rows, "pulseline_sla_performance", format, "SLA Report");
+          return;
+        }
+        case "repeat-callers": {
+          const rows = dashboard.repeatCallers.map((r) => ({
+            "Phone Number": r.phoneDisplay,
+            "Total Missed Events": r.totalMissedCalls,
+            Category: r.category,
+            "First Missed": r.firstMissedLabel,
+            "Latest Missed": r.lastMissedLabel,
+            "Callback Attempts": r.totalCallbackAttempts,
+            "Successful Connections": r.successfulConnections,
+            "Assigned Agent": r.assignedAgent,
+            "Current Status": r.currentStatus
+          }));
+          sendTabularExport(res, rows, "pulseline_repeat_callers", format, "Repeat Callers");
+          return;
+        }
+        case "daily-historical": {
+          const rows = central.overallDay.map((d) => ({
+            Date: d.dateLabel,
+            "Total Incoming Calls": d.totalIncomingCalls,
+            "Total Missed Calls": d.totalMissedCalls,
+            "Missed Percentage": d.missedPercentage === null ? "N/A" : `${d.missedPercentage.toFixed(1)}%`,
+            "Recovered Unique": d.recoveredCount,
+            "Average Recovery Time": formatAvgDuration(d.avgRecoverySeconds)
+          }));
+          sendTabularExport(res, rows, "pulseline_daily_historical", format, "Daily Report");
+          return;
+        }
+        case "template": {
+          const type = req.query.type === "missed_call_details" ? "missed_call_details" : "call_records";
+          if (type === "missed_call_details") {
+            sendTabularExport(
+              res,
+              [
+                {
+                  "Missed Call Date": "31/12/2026 10:15:00",
+                  "Phone Number": "9876543210",
+                  "Lead Owner": "Alisha",
+                  "Missed By": "Alisha",
+                  "Connected Date": "31/12/2026 10:19:00",
+                  "Connected Status": "Connected",
+                  "Connected By": "Alisha"
+                }
+              ],
+              "myoperator_missed_call_details_template",
+              "csv"
+            );
+            return;
+          }
           sendTabularExport(
             res,
             [
               {
-                "Missed Call Date": "31/12/2026 10:15:00",
-                "Phone Number": "9876543210",
-                "Lead Owner": "Alisha",
-                "Missed By": "Alisha",
-                "Connected Date": "31/12/2026 10:19:00",
-                "Connected Status": "Connected",
-                "Connected By": "Alisha"
+                UID: "MO-SAMPLE-001",
+                Event: "Missed Call",
+                Type: "incoming",
+                Status: "missed",
+                From: "+91 9876543210",
+                Name: "Rohan Sharma",
+                Country: "India",
+                State: "Delhi",
+                "Duration (in seconds)": 0,
+                Timestamp: "31/12/2026 10:15:00",
+                "User detail": "Alisha",
+                Department: "OPD",
+                "Log source": "MyOperator IVR",
+                "Any note": ""
               }
             ],
-            "myoperator_missed_call_details_template",
+            "myoperator_call_records_template",
             "csv"
           );
           return;
         }
-        sendTabularExport(
-          res,
-          [
-            {
-              UID: "MO-SAMPLE-001",
-              Event: "Missed Call",
-              Type: "incoming",
-              Status: "missed",
-              From: "+91 9876543210",
-              Name: "Rohan Sharma",
-              Country: "India",
-              State: "Delhi",
-              "Duration (in seconds)": 0,
-              Timestamp: "31/12/2026 10:15:00",
-              "User detail": "Alisha",
-              Department: "OPD",
-              "Log source": "MyOperator IVR",
-              "Any note": ""
-            }
-          ],
-          "myoperator_call_records_template",
-          "csv"
-        );
-        return;
+        default:
+          res.status(404).json({ error: "Unknown export report requested." });
       }
-      default:
-        res.status(404).json({ error: "Unknown export report requested." });
+    } catch (err) {
+      next(err);
     }
-  } catch (err) {
-    next(err);
-  }
-});
-app.use((err, _req, res, _next) => {
-  console.error("API Error:", err);
-  if (err instanceof multer.MulterError) {
-    res.status(400).json({ error: `File upload error: ${err.message}` });
-    return;
-  }
-  const message = err instanceof Error && err.message && err.message.length < 200 ? err.message : "An unexpected server error occurred.";
-  res.status(500).json({ error: message });
-});
+  });
+  app.use((err, _req, res, _next) => {
+    console.error("API Error:", err);
+    if (err instanceof multer.MulterError) {
+      res.status(400).json({ error: `File upload error: ${err.message}` });
+      return;
+    }
+    const message = err instanceof Error && err.message && err.message.length < 240 ? err.message : "An unexpected server error occurred.";
+    res.status(500).json({ error: message });
+  });
+  return app;
+}
+
+// server.ts
+dotenv.config({ path: ".env.local" });
+dotenv.config();
+var PORT = Number(process.env.PORT ?? 3e3);
+var isProd = process.env.NODE_ENV === "production";
 async function bootstrap() {
-  try {
-    const snap = await getAllDataSnapshot();
-    if (snap.callRecords.length === 0 && snap.importBatches.length === 0) {
-      const { batch, records } = generateSampleDataset();
-      await insertCallRecordsIdempotent(batch, records);
-    }
-  } catch (err) {
-    console.error("Initial data check skipped:", err);
-  }
+  const app = createApiApp();
   if (isProd) {
     const distDir = path2.resolve(process.cwd(), "dist");
     if (fs2.existsSync(distDir)) {
-      app.use(express.static(distDir));
+      app.use(express2.static(distDir));
       app.get("*", (_req, res) => {
         res.sendFile(path2.join(distDir, "index.html"));
       });

@@ -138,10 +138,15 @@ export interface ImportBatch {
   fileType: 'call_records' | 'missed_call_details' | 'sample_seed';
   format: 'csv' | 'xlsx' | 'seed';
   totalRows: number;
+  validRows?: number;
   importedRows: number;
   duplicateRows: number;
   invalidRows: number;
+  rejectedRows?: number;
   failedRows: number;
+  status?: 'pending' | 'processing' | 'completed' | 'failed';
+  fileFingerprint?: string | null;
+  linkedRecordCount?: number;
   unmappedAgents: string[];
   columnMapping: Record<string, string>;
   notes: string;
@@ -663,5 +668,141 @@ export interface OverviewDrilldownResponse {
   callLegs: MissedEventLegRow[];
   cases: MissedCallCase[];
 }
+
+export interface ComparisonMetricRow {
+  metric: 'Total Calls' | 'Missed Calls' | 'Recovered' | 'Lost';
+  eventWise: number;
+  actualUnique: number;
+  note: string;
+}
+
+export interface AgentReconciliationRow {
+  agentName: string;
+  extension: string;
+  isUnassignedRow: boolean;
+  totalCallEvents: number;
+  totalUniqueCustomers: number;
+  eventWiseMissedCalls: number;
+  actualUniqueMissedCustomers: number;
+  recoveredUniqueCustomers: number;
+  lostUniqueCustomers: number;
+  pendingWithinWindow: number;
+  avgRecoverySeconds: number | null;
+  recoveryRatePct: number | null;
+}
+
+export interface RecoveryAgentPerformanceRow {
+  agentName: string;
+  extension: string;
+  isUnassignedRow: boolean;
+  missedCustomersOwned: number;
+  recoveredAsMissedOwner: number;
+  recoveredAsRecoveryAgent: number;
+  avgRecoverySecondsAsRecoveryAgent: number | null;
+  rec5: number;
+  rec10: number;
+  rec15: number;
+  rec20: number;
+  rec25: number;
+  rec30: number;
+  rec60: number;
+  recAbove60: number;
+}
+
+export interface ReconciliationCheckItem {
+  id: string;
+  label: string;
+  expected: number;
+  actual: number;
+  delta: number;
+  passed: boolean;
+  detail: string;
+}
+
+export interface DataQualityDiagnosticItem {
+  id: string;
+  label: string;
+  count: number;
+  severity: 'ok' | 'warning' | 'error';
+  detail: string;
+  samples: string[];
+}
+
+export interface CrossAgentRecoveryPair {
+  missedCallAgent: string;
+  recoveryAgent: string;
+  count: number;
+  avgRecoverySeconds: number | null;
+}
+
+export interface CentralDashboardPayload {
+  activePeriodLabel: string;
+  timezone: string;
+  recoveryWindowHours: number;
+  totalStoredRecords: number;
+  comparisonRows: ComparisonMetricRow[];
+  overallDay: OverviewDayRow[];
+  overallHour: OverviewHourRow[];
+  overallTotal: OverviewTotalRow;
+  agentReconciliationRows: AgentReconciliationRow[];
+  agentReconciliationTotal: AgentReconciliationRow;
+  recoverySummary: {
+    actualUniqueMissed: number;
+    recoveredUnique: number;
+    lostUnique: number;
+    pendingWithinWindow: number;
+    recoveryPct: number | null;
+    lostPct: number | null;
+    avgRecoverySeconds: number | null;
+    postPeriodRecoveredCount: number;
+    cumulativeBuckets: {
+      label: string;
+      minutes: number;
+      count: number;
+      pct: number | null;
+    }[];
+    above60Count: number;
+    above60Pct: number | null;
+  };
+  recoveryAgentRows: RecoveryAgentPerformanceRow[];
+  recoveryAgentTotal: RecoveryAgentPerformanceRow;
+  crossAgentPairs: CrossAgentRecoveryPair[];
+  reconciliationChecks: ReconciliationCheckItem[];
+  reconciliationAllPassed: boolean;
+  dataQualityDiagnostics: DataQualityDiagnosticItem[];
+  dailyTotalsMatchHourly: boolean;
+  nonRosterAgentNames: { name: string; count: number }[];
+  customerOutcomes: {
+    phoneNormalized: string;
+    phoneDisplay: string;
+    primaryAgent: string;
+    missedCallAgent: string;
+    recoveryAgent: string | null;
+    firstMissedIso: string;
+    firstMissedLabel: string;
+    missedEventsCount: number;
+    firstConnectedIso: string | null;
+    firstConnectedLabel: string | null;
+    recoverySeconds: number | null;
+    status: 'Recovered' | 'Lost';
+    withinOpenWindow: boolean;
+    recoveredAfterPeriod: boolean;
+  }[];
+  hasSampleData: boolean;
+}
+
+export interface PaginatedImportsResponse {
+  items: ImportBatch[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface AdminStatusResponse {
+  configured: boolean;
+  source: 'env' | 'db' | 'none';
+}
+
 
 

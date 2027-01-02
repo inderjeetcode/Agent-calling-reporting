@@ -1,4 +1,4 @@
-import type { FilterParams, OverviewReportPayload } from '../../shared/constants.ts';
+import type { CentralDashboardPayload, FilterParams } from '../../shared/constants.ts';
 import { formatTimeRangeLabel } from './agentMatrixImage.ts';
 
 export type OverallViewMode = 'day' | 'hour';
@@ -45,7 +45,7 @@ function drawRoundedRect(
 }
 
 export async function renderOverviewReportPngBlob(
-  report: OverviewReportPayload,
+  report: CentralDashboardPayload,
   filters: FilterParams,
   overallMode: OverallViewMode
 ): Promise<Blob> {
@@ -53,7 +53,7 @@ export async function renderOverviewReportPngBlob(
     try {
       await document.fonts.ready;
     } catch {
-      // continue with system fallback fonts
+      // continue with fallback fonts
     }
   }
 
@@ -62,16 +62,18 @@ export async function renderOverviewReportPngBlob(
 
   const padX = 28;
   const padY = 26;
-  const tableWidth = 1180;
+  const tableWidth = 1200;
   const canvasWidth = tableWidth + padX * 2;
 
   const headerBannerH = 104;
-  const sectionGap = 20;
+  const sectionGap = 18;
   const sectionBarH = 38;
   const tableHeaderH = 44;
-  const rowH = 32;
+  const rowH = 31;
   const totalRowH = 36;
   const footerH = 34;
+
+  const compHeight = sectionBarH + tableHeaderH + report.comparisonRows.length * rowH;
 
   const overallRows =
     overallMode === 'day'
@@ -92,10 +94,19 @@ export async function renderOverviewReportPngBlob(
 
   const t1Count = Math.max(1, overallRows.length);
   const t1Height = sectionBarH + tableHeaderH + t1Count * rowH + totalRowH;
-  const t2Height = sectionBarH + tableHeaderH + report.agentRows.length * rowH + totalRowH;
+  const t2Height =
+    sectionBarH + tableHeaderH + report.agentReconciliationRows.length * rowH + totalRowH;
 
   const canvasHeight =
-    padY * 2 + headerBannerH + sectionGap + t1Height + sectionGap + t2Height + footerH;
+    padY * 2 +
+    headerBannerH +
+    sectionGap +
+    compHeight +
+    sectionGap +
+    t1Height +
+    sectionGap +
+    t2Height +
+    footerH;
 
   const scale = 2;
   const canvas = document.createElement('canvas');
@@ -105,7 +116,6 @@ export async function renderOverviewReportPngBlob(
   if (!ctx) throw new Error('Unable to create canvas context for PNG export.');
   ctx.scale(scale, scale);
 
-  // Page backdrop
   ctx.fillStyle = '#f8fafc';
   ctx.fillRect(0, 0, canvasWidth, canvasHeight);
 
@@ -116,7 +126,6 @@ export async function renderOverviewReportPngBlob(
   drawRoundedRect(ctx, x0, y, tableWidth, headerBannerH, 10);
   ctx.fillStyle = '#0f2744';
   ctx.fill();
-
   ctx.save();
   drawRoundedRect(ctx, x0, y, tableWidth, headerBannerH, 10);
   ctx.clip();
@@ -137,7 +146,7 @@ export async function renderOverviewReportPngBlob(
   ctx.fillStyle = '#cbd5e1';
   ctx.font = `500 11.5px ${sans}`;
   ctx.fillText(
-    `Overall View: ${overallMode === 'day' ? 'OVERALL DAY' : 'OVERALL HOUR (24 Intervals)'}  ·  21 Fixed Approved Agents`,
+    `Overall View: ${overallMode === 'day' ? 'OVERALL DAY' : 'OVERALL HOUR (24 Intervals)'}  ·  21 Fixed Approved Agents + Unassigned`,
     x0 + 24,
     y + 70
   );
@@ -160,12 +169,106 @@ export async function renderOverviewReportPngBlob(
   y += headerBannerH + sectionGap;
 
   // -------------------------------------------------------------------
+  // TABLE 0: EVENT-WISE VS ACTUAL UNIQUE COMPARISON
+  // -------------------------------------------------------------------
+  const compCols = [
+    { label: 'Metric', width: 320, align: 'left' as const },
+    { label: 'Event-wise Count', width: 200, align: 'right' as const },
+    { label: 'Actual Unique Customers', width: 220, align: 'right' as const },
+    { label: 'Counting Definition', width: 460, align: 'left' as const },
+  ];
+
+  ctx.save();
+  drawRoundedRect(ctx, x0, y, tableWidth, compHeight, 8);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.clip();
+
+  ctx.fillStyle = '#0f2744';
+  ctx.fillRect(x0, y, tableWidth, sectionBarH);
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `700 12.5px ${sans}`;
+  ctx.fillText('EVENT-WISE VS ACTUAL UNIQUE SUMMARY', x0 + 16, y + sectionBarH / 2);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#93c5fd';
+  ctx.font = `700 11px ${sans}`;
+  ctx.fillText('DUAL-COUNTING ENGINE', x0 + tableWidth - 16, y + sectionBarH / 2);
+  y += sectionBarH;
+
+  ctx.fillStyle = '#f1f5f9';
+  ctx.fillRect(x0, y, tableWidth, tableHeaderH);
+  let cx = x0;
+  for (let i = 0; i < compCols.length; i++) {
+    const col = compCols[i];
+    ctx.fillStyle = '#1e293b';
+    ctx.font = `700 11.5px ${sans}`;
+    if (col.align === 'left') {
+      ctx.textAlign = 'left';
+      ctx.fillText(col.label, cx + 16, y + tableHeaderH / 2);
+    } else {
+      ctx.textAlign = 'right';
+      ctx.fillText(col.label, cx + col.width - 16, y + tableHeaderH / 2);
+    }
+    cx += col.width;
+  }
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.beginPath();
+  ctx.moveTo(x0, y + tableHeaderH);
+  ctx.lineTo(x0 + tableWidth, y + tableHeaderH);
+  ctx.stroke();
+  y += tableHeaderH;
+
+  for (let r = 0; r < report.comparisonRows.length; r++) {
+    const row = report.comparisonRows[r];
+    ctx.fillStyle = r % 2 === 1 ? '#f8fafc' : '#ffffff';
+    ctx.fillRect(x0, y, tableWidth, rowH);
+    cx = x0;
+    const isMissed = row.metric === 'Missed Calls';
+    const isRecovered = row.metric === 'Recovered';
+    const isLost = row.metric === 'Lost';
+    const vals = [row.metric, row.eventWise.toLocaleString(), row.actualUnique.toLocaleString(), row.note];
+    for (let i = 0; i < compCols.length; i++) {
+      const col = compCols[i];
+      if (i === 0) {
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#0f172a';
+        ctx.font = `700 11.5px ${sans}`;
+        ctx.fillText(vals[i], cx + 16, y + rowH / 2);
+      } else if (i === 3) {
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#64748b';
+        ctx.font = `500 10.5px ${sans}`;
+        ctx.fillText(vals[i], cx + 16, y + rowH / 2);
+      } else {
+        ctx.textAlign = 'right';
+        ctx.font = `700 12px ${mono}`;
+        ctx.fillStyle = isMissed ? '#b91c1c' : isRecovered ? '#047857' : isLost ? '#b91c1c' : '#334155';
+        ctx.fillText(vals[i], cx + col.width - 16, y + rowH / 2);
+      }
+      cx += col.width;
+    }
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.moveTo(x0, y + rowH);
+    ctx.lineTo(x0 + tableWidth, y + rowH);
+    ctx.stroke();
+    y += rowH;
+  }
+  ctx.restore();
+  y += sectionGap;
+
+  // -------------------------------------------------------------------
   // TABLE 1: OVERALL CALL PERFORMANCE
   // -------------------------------------------------------------------
   const t1Cols = [
-    { label: overallMode === 'day' ? 'Date' : 'Hour', width: 290, align: 'left' as const },
-    { label: 'Total Incoming Calls', width: 220, align: 'right' as const },
-    { label: 'Total Missed Calls', width: 220, align: 'right' as const },
+    { label: overallMode === 'day' ? 'Date' : 'Hour', width: 300, align: 'left' as const },
+    { label: 'Total Incoming Calls', width: 225, align: 'right' as const },
+    { label: 'Total Missed Calls', width: 225, align: 'right' as const },
     { label: 'Missed Percentage', width: 215, align: 'right' as const },
     { label: 'Average Recovery Time', width: 235, align: 'right' as const },
   ];
@@ -179,7 +282,6 @@ export async function renderOverviewReportPngBlob(
   ctx.stroke();
   ctx.clip();
 
-  // Section header bar
   ctx.fillStyle = '#0f2744';
   ctx.fillRect(x0, y, tableWidth, sectionBarH);
   ctx.textBaseline = 'middle';
@@ -187,7 +289,6 @@ export async function renderOverviewReportPngBlob(
   ctx.fillStyle = '#ffffff';
   ctx.font = `700 12.5px ${sans}`;
   ctx.fillText('OVERALL CALL PERFORMANCE', x0 + 16, y + sectionBarH / 2);
-
   ctx.textAlign = 'right';
   ctx.fillStyle = '#93c5fd';
   ctx.font = `700 11px ${sans}`;
@@ -198,10 +299,9 @@ export async function renderOverviewReportPngBlob(
   );
   y += sectionBarH;
 
-  // Table 1 column headers
   ctx.fillStyle = '#f1f5f9';
   ctx.fillRect(x0, y, tableWidth, tableHeaderH);
-  let cx = x0;
+  cx = x0;
   for (let i = 0; i < t1Cols.length; i++) {
     const col = t1Cols[i];
     ctx.fillStyle = '#1e293b';
@@ -212,13 +312,6 @@ export async function renderOverviewReportPngBlob(
     } else {
       ctx.textAlign = 'right';
       ctx.fillText(col.label, cx + col.width - 16, y + tableHeaderH / 2);
-    }
-    if (i < t1Cols.length - 1) {
-      ctx.strokeStyle = '#e2e8f0';
-      ctx.beginPath();
-      ctx.moveTo(cx + col.width, y);
-      ctx.lineTo(cx + col.width, y + tableHeaderH);
-      ctx.stroke();
     }
     cx += col.width;
   }
@@ -240,7 +333,6 @@ export async function renderOverviewReportPngBlob(
       const row = overallRows[r];
       ctx.fillStyle = r % 2 === 1 ? '#f8fafc' : '#ffffff';
       ctx.fillRect(x0, y, tableWidth, rowH);
-
       cx = x0;
       const vals = [row.label, row.incoming.toLocaleString(), row.missed.toLocaleString(), row.pct, row.avg];
       for (let i = 0; i < t1Cols.length; i++) {
@@ -265,16 +357,8 @@ export async function renderOverviewReportPngBlob(
               : '#94a3b8';
           ctx.fillText(vals[i], cx + col.width - 16, y + rowH / 2);
         }
-        if (i < t1Cols.length - 1) {
-          ctx.strokeStyle = '#f1f5f9';
-          ctx.beginPath();
-          ctx.moveTo(cx + col.width, y);
-          ctx.lineTo(cx + col.width, y + rowH);
-          ctx.stroke();
-        }
         cx += col.width;
       }
-
       ctx.strokeStyle = '#e2e8f0';
       ctx.beginPath();
       ctx.moveTo(x0, y + rowH);
@@ -284,7 +368,6 @@ export async function renderOverviewReportPngBlob(
     }
   }
 
-  // Table 1 OVERALL TOTAL row
   const ot = report.overallTotal;
   ctx.fillStyle = '#e2e8f0';
   ctx.fillRect(x0, y, tableWidth, totalRowH);
@@ -313,23 +396,20 @@ export async function renderOverviewReportPngBlob(
     cx += col.width;
   }
   ctx.restore();
-
   y += totalRowH + sectionGap;
 
   // -------------------------------------------------------------------
-  // TABLE 2: AGENT-WISE PERFORMANCE (FIXED 21 AGENTS)
+  // TABLE 2: AGENT-WISE EXACT RECONCILIATION (21 Agents + Unassigned + TEAM TOTAL)
   // -------------------------------------------------------------------
   const t2Cols = [
-    { label: 'Agent Name', sub: '', width: 256, align: 'left' as const },
-    { label: 'Total Calls', sub: 'Events', width: 96, align: 'right' as const },
-    { label: 'Total Missed', sub: 'Calls', width: 108, align: 'right' as const },
-    { label: 'Within', sub: '5 Min', width: 102, align: 'right' as const },
-    { label: 'Within', sub: '10 Min', width: 102, align: 'right' as const },
-    { label: 'Within', sub: '15 Min', width: 102, align: 'right' as const },
-    { label: 'Within', sub: '20 Min', width: 102, align: 'right' as const },
-    { label: 'Within', sub: '25 Min', width: 102, align: 'right' as const },
-    { label: 'Within', sub: '30 Min', width: 102, align: 'right' as const },
-    { label: 'Within', sub: '60 Min', width: 108, align: 'right' as const },
+    { label: 'Agent Name', sub: '', width: 260, align: 'left' as const },
+    { label: 'Total Call', sub: 'Events', width: 120, align: 'right' as const },
+    { label: 'Total Unique', sub: 'Customers', width: 135, align: 'right' as const },
+    { label: 'Event-wise', sub: 'Missed Calls', width: 135, align: 'right' as const },
+    { label: 'Actual Unique', sub: 'Missed', width: 135, align: 'right' as const },
+    { label: 'Recovered', sub: 'Unique', width: 135, align: 'right' as const },
+    { label: 'Lost', sub: 'Unique', width: 130, align: 'right' as const },
+    { label: 'Recovery', sub: 'Time (Avg)', width: 150, align: 'right' as const },
   ];
 
   ctx.save();
@@ -341,22 +421,23 @@ export async function renderOverviewReportPngBlob(
   ctx.stroke();
   ctx.clip();
 
-  // Section header bar
   ctx.fillStyle = '#0f2744';
   ctx.fillRect(x0, y, tableWidth, sectionBarH);
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
   ctx.fillStyle = '#ffffff';
   ctx.font = `700 12.5px ${sans}`;
-  ctx.fillText('AGENT-WISE PERFORMANCE', x0 + 16, y + sectionBarH / 2);
-
+  ctx.fillText('AGENT-WISE RECONCILIATION', x0 + 16, y + sectionBarH / 2);
   ctx.textAlign = 'right';
-  ctx.fillStyle = '#93c5fd';
+  ctx.fillStyle = report.reconciliationAllPassed ? '#6ee7b7' : '#fca5a5';
   ctx.font = `700 11px ${sans}`;
-  ctx.fillText('FIXED 21 APPROVED AGENTS  ·  EXCLUSIVE RECOVERY BUCKETS', x0 + tableWidth - 16, y + sectionBarH / 2);
+  ctx.fillText(
+    report.reconciliationAllPassed ? '21 AGENTS + UNASSIGNED · RECONCILED' : '21 AGENTS + UNASSIGNED · CHECK DELTAS',
+    x0 + tableWidth - 16,
+    y + sectionBarH / 2
+  );
   y += sectionBarH;
 
-  // Table 2 column headers
   ctx.fillStyle = '#f1f5f9';
   ctx.fillRect(x0, y, tableWidth, tableHeaderH);
   cx = x0;
@@ -370,17 +451,11 @@ export async function renderOverviewReportPngBlob(
     } else {
       ctx.textAlign = 'right';
       ctx.font = `700 10.5px ${sans}`;
-      ctx.fillText(col.label, cx + col.width - 12, y + 16);
-      ctx.fillStyle = i >= 3 ? '#047857' : i === 2 ? '#b91c1c' : '#64748b';
+      ctx.fillText(col.label, cx + col.width - 14, y + 16);
+      ctx.fillStyle =
+        i === 3 || i === 4 || i === 6 ? '#b91c1c' : i === 5 || i === 7 ? '#047857' : '#64748b';
       ctx.font = `700 10.5px ${sans}`;
-      ctx.fillText(col.sub, cx + col.width - 12, y + 31);
-    }
-    if (i < t2Cols.length - 1) {
-      ctx.strokeStyle = '#e2e8f0';
-      ctx.beginPath();
-      ctx.moveTo(cx + col.width, y);
-      ctx.lineTo(cx + col.width, y + tableHeaderH);
-      ctx.stroke();
+      ctx.fillText(col.sub, cx + col.width - 14, y + 31);
     }
     cx += col.width;
   }
@@ -391,31 +466,33 @@ export async function renderOverviewReportPngBlob(
   ctx.stroke();
   y += tableHeaderH;
 
-  for (let r = 0; r < report.agentRows.length; r++) {
-    const a = report.agentRows[r];
-    ctx.fillStyle = r % 2 === 1 ? '#f8fafc' : '#ffffff';
+  for (let r = 0; r < report.agentReconciliationRows.length; r++) {
+    const a = report.agentReconciliationRows[r];
+    ctx.fillStyle = a.isUnassignedRow ? '#fff7ed' : r % 2 === 1 ? '#f8fafc' : '#ffffff';
     ctx.fillRect(x0, y, tableWidth, rowH);
-
     const vals = [
       a.agentName,
-      String(a.totalCalls),
-      String(a.totalMissedCalls),
-      String(a.rec5),
-      String(a.rec10),
-      String(a.rec15),
-      String(a.rec20),
-      String(a.rec25),
-      String(a.rec30),
-      String(a.rec60),
+      String(a.totalCallEvents),
+      String(a.totalUniqueCustomers),
+      String(a.eventWiseMissedCalls),
+      String(a.actualUniqueMissedCustomers),
+      String(a.recoveredUniqueCustomers),
+      String(a.lostUniqueCustomers),
+      formatAvgRecoverySeconds(a.avgRecoverySeconds),
     ];
     cx = x0;
     for (let i = 0; i < t2Cols.length; i++) {
       const col = t2Cols[i];
       if (i === 0) {
         ctx.textAlign = 'left';
-        ctx.fillStyle = '#0f172a';
-        ctx.font = `600 11.5px ${sans}`;
+        ctx.fillStyle = a.isUnassignedRow ? '#9a3412' : '#0f172a';
+        ctx.font = `${a.isUnassignedRow ? 700 : 600} 11.5px ${sans}`;
         ctx.fillText(vals[i], cx + 16, y + rowH / 2);
+      } else if (i === 7) {
+        ctx.textAlign = 'right';
+        ctx.font = `600 11px ${mono}`;
+        ctx.fillStyle = a.avgRecoverySeconds !== null ? '#047857' : '#94a3b8';
+        ctx.fillText(vals[i], cx + col.width - 14, y + rowH / 2);
       } else {
         const num = Number(vals[i]);
         ctx.textAlign = 'right';
@@ -423,23 +500,15 @@ export async function renderOverviewReportPngBlob(
         ctx.fillStyle =
           num === 0
             ? '#cbd5e1'
-            : i === 1
-            ? '#475569'
-            : i === 2
+            : i === 3 || i === 4 || i === 6
             ? '#b91c1c'
-            : '#047857';
-        ctx.fillText(vals[i], cx + col.width - 12, y + rowH / 2);
-      }
-      if (i < t2Cols.length - 1) {
-        ctx.strokeStyle = '#f1f5f9';
-        ctx.beginPath();
-        ctx.moveTo(cx + col.width, y);
-        ctx.lineTo(cx + col.width, y + rowH);
-        ctx.stroke();
+            : i === 5
+            ? '#047857'
+            : '#475569';
+        ctx.fillText(vals[i], cx + col.width - 14, y + rowH / 2);
       }
       cx += col.width;
     }
-
     ctx.strokeStyle = '#e2e8f0';
     ctx.beginPath();
     ctx.moveTo(x0, y + rowH);
@@ -448,21 +517,18 @@ export async function renderOverviewReportPngBlob(
     y += rowH;
   }
 
-  // TEAM TOTAL row
-  const tt = report.teamTotal;
+  const tt = report.agentReconciliationTotal;
   ctx.fillStyle = '#0f2744';
   ctx.fillRect(x0, y, tableWidth, totalRowH);
   const t2Totals = [
-    'TEAM TOTAL (21 Agents)',
-    String(tt.totalCalls),
-    String(tt.totalMissedCalls),
-    String(tt.rec5),
-    String(tt.rec10),
-    String(tt.rec15),
-    String(tt.rec20),
-    String(tt.rec25),
-    String(tt.rec30),
-    String(tt.rec60),
+    'TEAM TOTAL (21 Agents + Unassigned)',
+    tt.totalCallEvents.toLocaleString(),
+    tt.totalUniqueCustomers.toLocaleString(),
+    tt.eventWiseMissedCalls.toLocaleString(),
+    tt.actualUniqueMissedCustomers.toLocaleString(),
+    tt.recoveredUniqueCustomers.toLocaleString(),
+    tt.lostUniqueCustomers.toLocaleString(),
+    formatAvgRecoverySeconds(tt.avgRecoverySeconds),
   ];
   cx = x0;
   for (let i = 0; i < t2Cols.length; i++) {
@@ -470,26 +536,26 @@ export async function renderOverviewReportPngBlob(
     if (i === 0) {
       ctx.textAlign = 'left';
       ctx.fillStyle = '#ffffff';
-      ctx.font = `800 11.5px ${sans}`;
+      ctx.font = `800 11px ${sans}`;
       ctx.fillText(t2Totals[i], cx + 16, y + totalRowH / 2);
     } else {
       ctx.textAlign = 'right';
       ctx.font = `800 11.5px ${mono}`;
-      ctx.fillStyle = i === 1 ? '#e2e8f0' : i === 2 ? '#fca5a5' : '#6ee7b7';
-      ctx.fillText(t2Totals[i], cx + col.width - 12, y + totalRowH / 2);
+      ctx.fillStyle =
+        i === 3 || i === 4 || i === 6 ? '#fca5a5' : i === 5 || i === 7 ? '#6ee7b7' : '#e2e8f0';
+      ctx.fillText(t2Totals[i], cx + col.width - 14, y + totalRowH / 2);
     }
     cx += col.width;
   }
   ctx.restore();
 
-  // Footer
   y += totalRowH + 14;
   ctx.textBaseline = 'top';
   ctx.textAlign = 'left';
   ctx.fillStyle = '#64748b';
   ctx.font = `500 10.5px ${sans}`;
   ctx.fillText(
-    'PulseLine MIS · MaxPetZ Hospitals Pvt. Ltd. · Missed calls are event-level (not deduplicated) · Recoveries credited to connecting agent in exclusive buckets.',
+    'PulseLine MIS · MaxPetZ Hospitals Pvt. Ltd. · Event-wise counts never deduplicated · Unique customer attributed once to earliest qualifying event.',
     x0 + 4,
     y
   );

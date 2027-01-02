@@ -1,7 +1,9 @@
 import type {
+  AdminStatusResponse,
   AppSettings,
   CallRecord,
   CallbackCategory,
+  CentralDashboardPayload,
   DashboardPayload,
   DrilldownKind,
   DrilldownResponse,
@@ -13,7 +15,37 @@ import type {
   OverviewDrilldownResponse,
   OverviewDrilldownScope,
   OverviewReportPayload,
+  PaginatedImportsResponse,
 } from '../../shared/constants.ts';
+
+// Admin token is intentionally kept in memory only (never localStorage/sessionStorage).
+let inMemoryAdminToken = '';
+
+export function setInMemoryAdminToken(token: string): void {
+  inMemoryAdminToken = token.trim();
+}
+
+export function getInMemoryAdminToken(): string {
+  return inMemoryAdminToken;
+}
+
+function adminHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra);
+  if (inMemoryAdminToken) {
+    headers.set('Authorization', `Bearer ${inMemoryAdminToken}`);
+  }
+  return headers;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
 
 export function getIstTodayIso(): string {
   const ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
@@ -94,20 +126,60 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
+    let code: string | undefined;
     try {
-      const body = (await res.json()) as { error?: string };
+      const body = (await res.json()) as { error?: string; code?: string };
       if (body.error) msg = body.error;
+      if (body.code) code = body.code;
     } catch {
       // ignore json parse error
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status, code);
   }
   return (await res.json()) as T;
+}
+
+// ---------------------------------------------------------------------------
+// CENTRALIZED DUAL-COUNTING DASHBOARD API
+// ---------------------------------------------------------------------------
+export async function apiGetCentralDashboard(
+  filters: FilterParams,
+  recoveryWindowHours?: number
+): Promise<CentralDashboardPayload> {
+  const qs = buildOverviewDateQuery(filters);
+  if (recoveryWindowHours !== undefined) {
+    qs.set('recoveryWindowHours', String(recoveryWindowHours));
+  }
+  const s = qs.toString();
+  return fetchJson<CentralDashboardPayload>(`/api/central-dashboard${s ? `?${s}` : ''}`);
 }
 
 export async function apiGetDashboard(filters: FilterParams): Promise<DashboardPayload> {
   const qs = buildQueryString(filters);
   return fetchJson<DashboardPayload>(`/api/dashboard${qs ? `?${qs}` : ''}`);
+}
+
+// ---------------------------------------------------------------------------
+// ADMIN AUTH API
+// ---------------------------------------------------------------------------
+export async function apiGetAdminStatus(): Promise<AdminStatusResponse> {
+  return fetchJson<AdminStatusResponse>('/api/admin/status');
+}
+
+export async function apiSetupAdmin(passcode: string): Promise<{ ok: boolean; source: 'db' }> {
+  return fetchJson('/api/admin/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode }),
+  });
+}
+
+export async function apiVerifyAdmin(passcode: string): Promise<{ ok: boolean; source: 'env' | 'db' }> {
+  return fetchJson('/api/admin/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ passcode }),
+  });
 }
 
 export interface MissedCallsResponse {
@@ -183,17 +255,37 @@ export async function apiUpdateLead(
 ): Promise<void> {
   await fetchJson(`/api/leads/${encodeURIComponent(caseKey)}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
 }
 
-export async function apiGetImports(): Promise<{ items: ImportBatch[] }> {
-  return fetchJson<{ items: ImportBatch[] }>('/api/imports');
+// ---------------------------------------------------------------------------
+// IMPORTS (Paginated history, SHA-256 fingerprint preview, protected confirm/delete)
+// ---------------------------------------------------------------------------
+export async function apiGetImports(
+  page: number = 1,
+  pageSize: number = 25
+): Promise<PaginatedImportsResponse> {
+  return fetchJson<PaginatedImportsResponse>(
+    `/api/imports?page=${encodeURIComponent(page)}&pageSize=${encodeURIComponent(pageSize)}`
+  );
+}
+
+export async function apiDeleteImportBatch(
+  batchId: string
+): Promise<{ ok: boolean; batchId: string; fileName: string | null; deletedRecords: number }> {
+  return fetchJson(`/api/imports/${encodeURIComponent(batchId)}`, {
+    method: 'DELETE',
+    headers: adminHeaders(),
+  });
 }
 
 export async function apiReprocessImports(): Promise<{ reprocessedCases: number; totalRecords: number }> {
-  return fetchJson('/api/imports/reprocess', { method: 'POST' });
+  return fetchJson('/api/imports/reprocess', {
+    method: 'POST',
+    headers: adminHeaders(),
+  });
 }
 
 export interface ImportPreviewResponse {
@@ -202,12 +294,20 @@ export interface ImportPreviewResponse {
   detectedType: 'call_records' | 'missed_call_details';
   headers: string[];
   totalRows: number;
+  fileFingerprint?: string;
+  duplicateFileBatch?: {
+    id: string;
+    fileName: string;
+    createdAt: string;
+    importedRows: number;
+  } | null;
   previewRows: Record<string, string>[];
   suggestedMapping: Record<string, string>;
   validationPreview: {
     validRows: number;
     duplicateRows: number;
     invalidRows: number;
+    rejectedRows?: number;
     failedRows: number;
     unmappedAgents: string[];
     validationErrors: { rowNumber: number; reason: string }[];
@@ -224,9 +324,11 @@ export interface ImportConfirmResponse {
   batch: ImportBatch;
   summary: {
     totalRows: number;
+    validRows?: number;
     importedRows: number;
     duplicateRows: number;
     invalidRows: number;
+    rejectedRows?: number;
     failedRows: number;
     unmappedAgents: string[];
     validationErrors: { rowNumber: number; reason: string }[];
@@ -242,13 +344,17 @@ export async function apiConfirmImport(
   fd.append('file', file);
   fd.append('fileType', fileType);
   fd.append('mapping', JSON.stringify(mapping));
-  return fetchJson<ImportConfirmResponse>('/api/imports/confirm', { method: 'POST', body: fd });
+  return fetchJson<ImportConfirmResponse>('/api/imports/confirm', {
+    method: 'POST',
+    headers: adminHeaders(),
+    body: fd,
+  });
 }
 
 export async function apiMapAgent(rawName: string, canonicalAgent: string): Promise<void> {
   await fetchJson('/api/mappings', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ rawName, canonicalAgent }),
   });
 }
@@ -273,7 +379,7 @@ export async function apiUpdateSettings(payload: {
 }): Promise<AppSettings> {
   return fetchJson<AppSettings>('/api/settings', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
 }
@@ -283,11 +389,17 @@ export async function apiGetDbHealth(): Promise<{ mode: 'postgres' | 'local'; ok
 }
 
 export async function apiLoadSampleData(): Promise<{ imported: number; duplicates: number; totalRows: number }> {
-  return fetchJson('/api/sample-data', { method: 'POST' });
+  return fetchJson('/api/sample-data', {
+    method: 'POST',
+    headers: adminHeaders(),
+  });
 }
 
 export async function apiClearAllData(): Promise<void> {
-  await fetchJson('/api/data', { method: 'DELETE' });
+  await fetchJson('/api/data', {
+    method: 'DELETE',
+    headers: adminHeaders(),
+  });
 }
 
 export type ExportReportType =
@@ -398,7 +510,7 @@ export async function apiGetOverviewDrilldown(
 }
 
 export function triggerOverviewTableExport(
-  table: 'overall-day' | 'overall-hour' | 'agents',
+  table: 'overall-day' | 'overall-hour' | 'agents' | 'comparison',
   format: 'csv' | 'xlsx',
   filters: FilterParams
 ): void {
@@ -433,5 +545,3 @@ export function triggerOverviewDrilldownExport(
   link.click();
   document.body.removeChild(link);
 }
-
-
