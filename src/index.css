@@ -11,11 +11,19 @@
     font-family: var(--font-sans);
     background-color: #f8fafc;
     color: #0f172a;
+    overflow-x: clip;
+    max-width: 100%;
   }
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* Smooth momentum scrolling inside table/drawer containers on mobile */
+.overflow-x-auto,
+.overflow-auto {
+  -webkit-overflow-scrolling: touch;
 }
 
 /* Refined table scrollbars for wide MIS reports */

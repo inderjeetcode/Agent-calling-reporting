@@ -10,6 +10,7 @@ import {
   Download,
   FileSpreadsheet,
   Filter,
+  Layers,
   RotateCcw,
   Search,
 } from 'lucide-react';
@@ -25,17 +26,20 @@ import {
 } from '../lib/api.ts';
 import {
   formatAvgRecoverySeconds,
-  renderOverviewReportPngBlob,
-  triggerOverviewReportDownload,
   type OverallViewMode,
 } from '../lib/overviewReportImage.ts';
+import { useReportImage } from '../context/ReportImageContext.tsx';
 import AgentDrilldownDrawer, { type DrilldownNavTarget } from './AgentDrilldownDrawer.tsx';
 import OverviewDrilldownDrawer from './OverviewDrilldownDrawer.tsx';
+import TableImageActions, { TableSelectCheckbox } from './TableImageActions.tsx';
+import { useRef } from 'react';
 
 interface OverviewViewProps {
   report: CentralDashboardPayload | null;
   loading: boolean;
   filters: FilterParams;
+  overallMode: OverallViewMode;
+  onChangeOverallMode: (mode: OverallViewMode) => void;
   onApplyFilters: (next: FilterParams) => void;
   onResetFilters: () => void;
   onInspectCase: (item: MissedCallCase) => void;
@@ -45,10 +49,17 @@ export default function OverviewView({
   report,
   loading,
   filters,
+  overallMode,
+  onChangeOverallMode,
   onApplyFilters,
   onResetFilters,
   onInspectCase,
 }: OverviewViewProps) {
+  const { registerLiveTable, captureCustomSections, setSelectorOpen, selectedCount } = useReportImage();
+  const comparisonTableRef = useRef<HTMLTableElement>(null);
+  const overallTableRef = useRef<HTMLTableElement>(null);
+  const agentTableRef = useRef<HTMLTableElement>(null);
+
   const [draftStartDate, setDraftStartDate] = useState(filters.startDate ?? '');
   const [draftEndDate, setDraftEndDate] = useState(filters.endDate ?? '');
   const [draftStartTime, setDraftStartTime] = useState(filters.startTime ?? '');
@@ -61,7 +72,6 @@ export default function OverviewView({
     setDraftEndTime(filters.endTime ?? '');
   }, [filters.startDate, filters.endDate, filters.startTime, filters.endTime]);
 
-  const [overallMode, setOverallMode] = useState<OverallViewMode>('day');
   const [t1Search, setT1Search] = useState('');
   const [t1SortCol, setT1SortCol] = useState<string>('key');
   const [t1SortDir, setT1SortDir] = useState<'asc' | 'desc'>('asc');
@@ -113,7 +123,7 @@ export default function OverviewView({
   };
 
   const handleSwitchMode = (mode: OverallViewMode) => {
-    setOverallMode(mode);
+    onChangeOverallMode(mode);
     setT1Search('');
     setT1SortCol('key');
     setT1SortDir('asc');
@@ -241,43 +251,121 @@ export default function OverviewView({
     });
   }, [report, t2Search, t2SortCol, t2SortDir]);
 
-  const handleCopyReportImage = async () => {
+  useEffect(() => {
+    const unregComp = registerLiveTable('comparison', () =>
+      comparisonTableRef.current && report
+        ? {
+            id: 'comparison',
+            title: 'Event-Wise vs Actual Unique Comparison',
+            subtitle: `${report.comparisonRows.length} summary metrics`,
+            badgeText: 'DUAL-COUNTING ENGINE',
+            tableEl: comparisonTableRef.current,
+            minWidth: 680,
+          }
+        : null
+    );
+    const unregOverall = registerLiveTable('overall-performance', () =>
+      overallTableRef.current && report
+        ? {
+            id: 'overall-performance',
+            title: 'Overall Call Performance',
+            subtitle: `${sortedTable1Rows.length} ${overallMode === 'hour' ? 'hourly intervals' : 'days'}${t1Search.trim() ? ` · Filtered by "${t1Search.trim()}"` : ''}`,
+            badgeText: overallMode === 'hour' ? 'OVERALL HOUR' : 'OVERALL DAY',
+            tableEl: overallTableRef.current,
+            minWidth: 700,
+          }
+        : null
+    );
+    const unregAgents = registerLiveTable('agent-reconciliation', () =>
+      agentTableRef.current && report
+        ? {
+            id: 'agent-reconciliation',
+            title: 'Agent-Wise Reconciliation',
+            subtitle: `${sortedAgents.length} row(s) shown${t2Search.trim() ? ` · Filtered by "${t2Search.trim()}"` : ' · 21 Approved Agents + Unassigned'}`,
+            badgeText: report.reconciliationAllPassed ? 'RECONCILED' : 'CHECK DELTAS',
+            tableEl: agentTableRef.current,
+            minWidth: 1040,
+          }
+        : null
+    );
+    return () => {
+      unregComp();
+      unregOverall();
+      unregAgents();
+    };
+  }, [registerLiveTable, report, overallMode, sortedTable1Rows.length, sortedAgents.length, t1Search, t2Search]);
+
+  const handleCaptureFullOverview = async (action: 'copy' | 'download') => {
     if (!report || copyState === 'working') return;
     setCopyState('working');
     setCopyMessage('');
     setFallbackPng(null);
 
-    const stamp =
-      filters.startDate && filters.endDate
-        ? `${filters.startDate}_to_${filters.endDate}`
-        : new Date().toISOString().slice(0, 10);
-    const fileName = `pulseline-call-performance_${overallMode}_${stamp}.png`;
-
     try {
-      const blob = await renderOverviewReportPngBlob(report, filters, overallMode);
-      const canClipboard =
-        typeof navigator !== 'undefined' &&
-        Boolean(navigator.clipboard?.write) &&
-        typeof ClipboardItem !== 'undefined';
+      const sections = [
+        comparisonTableRef.current
+          ? {
+              id: 'comparison',
+              title: 'Event-Wise vs Actual Unique Comparison',
+              subtitle: `${report.comparisonRows.length} summary metrics`,
+              badgeText: 'DUAL-COUNTING ENGINE',
+              tableEl: comparisonTableRef.current,
+              minWidth: 680,
+            }
+          : null,
+        overallTableRef.current
+          ? {
+              id: 'overall-performance',
+              title: 'Overall Call Performance',
+              subtitle: `${sortedTable1Rows.length} ${overallMode === 'hour' ? 'hourly intervals' : 'days'}${t1Search.trim() ? ` · Filtered by "${t1Search.trim()}"` : ''}`,
+              badgeText: overallMode === 'hour' ? 'OVERALL HOUR' : 'OVERALL DAY',
+              tableEl: overallTableRef.current,
+              minWidth: 700,
+            }
+          : null,
+        agentTableRef.current
+          ? {
+              id: 'agent-reconciliation',
+              title: 'Agent-Wise Reconciliation',
+              subtitle: `${sortedAgents.length} row(s) shown${t2Search.trim() ? ` · Filtered by "${t2Search.trim()}"` : ' · 21 Approved Agents + Unassigned'}`,
+              badgeText: report.reconciliationAllPassed ? 'RECONCILED' : 'CHECK DELTAS',
+              tableEl: agentTableRef.current,
+              minWidth: 1040,
+            }
+          : null,
+      ].filter((s): s is NonNullable<typeof s> => s !== null);
 
-      if (canClipboard) {
-        try {
-          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-          setCopyState('copied');
-          setCopyMessage('Report copied to clipboard — ready to paste into WhatsApp or Teams.');
-          setTimeout(() => setCopyState('idle'), 3500);
-          return;
-        } catch {
-          // fall through to download fallback
-        }
-      }
-
-      triggerOverviewReportDownload(blob, fileName);
-      setFallbackPng({ blob, fileName });
-      setCopyState('fallback');
-      setCopyMessage(
-        'Clipboard image copy is unavailable in this browser. High-resolution PNG downloaded instead.'
+      const res = await captureCustomSections(
+        sections,
+        {
+          reportTitle: 'PULSELINE MIS – CALL PERFORMANCE DASHBOARD',
+          subtitle: `Overall View: ${overallMode === 'day' ? 'OVERALL DAY' : 'OVERALL HOUR'} · 21 Fixed Approved Agents + Unassigned`,
+          activePeriodLabel: report.activePeriodLabel,
+          activeFiltersText:
+            filters.startTime || filters.endTime
+              ? `${filters.startTime || '00:00'}–${filters.endTime || '23:59'} IST`
+              : 'Asia/Kolkata (IST)',
+          tableCount: sections.length,
+        },
+        action,
+        `call-performance-${overallMode}`
       );
+
+      if (res.status === 'copied') {
+        setCopyState('copied');
+        setCopyMessage(res.message);
+        setTimeout(() => setCopyState('idle'), 3500);
+      } else if (res.status === 'downloaded') {
+        setCopyState('idle');
+        setCopyMessage(res.message);
+      } else if (res.status === 'fallback') {
+        if (res.blob && res.fileName) setFallbackPng({ blob: res.blob, fileName: res.fileName });
+        setCopyState('fallback');
+        setCopyMessage(res.message);
+      } else {
+        setCopyState('error');
+        setCopyMessage(res.message);
+      }
     } catch (err) {
       setCopyState('error');
       setCopyMessage(err instanceof Error ? err.message : 'Unable to generate report image.');
@@ -285,15 +373,15 @@ export default function OverviewView({
   };
 
   return (
-    <div className="space-y-5 bg-white">
+    <div className="space-y-4 sm:space-y-5 bg-white min-w-0 w-full">
       {/* 1. HEADER & FILTERS */}
       <div className="border border-slate-200 rounded-lg bg-white overflow-hidden">
-        <div className="bg-[#0f2744] px-5 py-4 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-lg font-extrabold tracking-tight text-white">
+        <div className="bg-[#0f2744] px-3.5 sm:px-5 py-3.5 sm:py-4 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3 sm:gap-4">
+          <div className="min-w-0">
+            <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-white leading-snug">
               PULSELINE MIS – CALL PERFORMANCE DASHBOARD
             </h2>
-            <p className="text-xs font-medium text-blue-200 mt-0.5">
+            <p className="text-xs font-medium text-blue-200 mt-0.5 break-words">
               MaxPetZ Hospitals Pvt. Ltd.
               {report ? ` · ${report.activePeriodLabel}` : ''}
               {filters.startTime || filters.endTime
@@ -302,63 +390,82 @@ export default function OverviewView({
             </p>
           </div>
 
-          <button
-            type="button"
-            disabled={!report || copyState === 'working'}
-            onClick={handleCopyReportImage}
-            className="inline-flex items-center gap-2 h-9 px-4 text-xs font-bold uppercase tracking-wide text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md shadow-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            {copyState === 'copied' ? <Check className="w-4 h-4" /> : <Camera className="w-4 h-4" />}
-            {copyState === 'working'
-              ? 'Generating PNG…'
-              : copyState === 'copied'
-              ? 'Copied to Clipboard'
-              : 'Copy Report as Image'}
-          </button>
+          <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={() => setSelectorOpen(true)}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[36px] sm:h-9 px-3 text-xs font-semibold text-blue-100 bg-slate-800/90 hover:bg-slate-700 border border-slate-600 rounded-md cursor-pointer whitespace-nowrap"
+            >
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              Select Tables{selectedCount > 0 ? ` (${selectedCount})` : ''}
+            </button>
+            <button
+              type="button"
+              disabled={!report || copyState === 'working'}
+              onClick={() => void handleCaptureFullOverview('copy')}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 min-h-[44px] sm:min-h-[36px] sm:h-9 px-4 text-xs font-bold uppercase tracking-wide text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-md shadow-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {copyState === 'copied' ? <Check className="w-4 h-4" /> : <Camera className="w-4 h-4" />}
+              {copyState === 'working'
+                ? 'Generating PNG…'
+                : copyState === 'copied'
+                ? 'Copied to Clipboard'
+                : 'Copy Report as Image'}
+            </button>
+            <button
+              type="button"
+              disabled={!report || copyState === 'working'}
+              onClick={() => void handleCaptureFullOverview('download')}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[36px] sm:h-9 px-3 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-600 rounded-md cursor-pointer whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              Download PNG
+            </button>
+          </div>
         </div>
 
-        <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-end gap-3">
-          <div>
+        <div className="px-3.5 sm:px-5 py-3 bg-slate-50 border-t border-slate-200 grid grid-cols-1 min-[360px]:grid-cols-2 sm:flex sm:flex-wrap sm:items-end gap-2.5 sm:gap-3">
+          <div className="min-w-0">
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">Start Date</label>
             <input
               type="date"
               value={draftStartDate}
               onChange={(e) => setDraftStartDate(e.target.value)}
-              className="h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full sm:w-auto h-11 sm:h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">End Date</label>
             <input
               type="date"
               value={draftEndDate}
               onChange={(e) => setDraftEndDate(e.target.value)}
-              className="h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full sm:w-auto h-11 sm:h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">Start Time</label>
             <input
               type="time"
               value={draftStartTime}
               onChange={(e) => setDraftStartTime(e.target.value)}
-              className="h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full sm:w-auto h-11 sm:h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
-          <div>
+          <div className="min-w-0">
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">End Time</label>
             <input
               type="time"
               value={draftEndTime}
               onChange={(e) => setDraftEndTime(e.target.value)}
-              className="h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full sm:w-auto h-11 sm:h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
 
           <button
             type="button"
             onClick={handleApplyFilter}
-            className="inline-flex items-center gap-1.5 h-9 px-4 text-xs font-semibold text-white bg-[#0f2744] hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-11 sm:h-9 px-4 text-xs font-semibold text-white bg-[#0f2744] hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
           >
             <Filter className="w-3.5 h-3.5" />
             Apply Filter
@@ -366,20 +473,20 @@ export default function OverviewView({
           <button
             type="button"
             onClick={handleReset}
-            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors cursor-pointer"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-11 sm:h-9 px-3.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             Reset
           </button>
 
-          <span className="ml-auto text-[11px] font-medium text-slate-500">
+          <span className="col-span-full sm:ml-auto text-[11px] font-medium text-slate-500">
             Timezone: Asia/Kolkata (IST)
           </span>
         </div>
 
         {copyMessage && (
           <div
-            className={`px-5 py-2 border-t text-xs flex flex-wrap items-center justify-between gap-2 ${
+            className={`px-3.5 sm:px-5 py-2 border-t text-xs flex flex-wrap items-center justify-between gap-2 ${
               copyState === 'error'
                 ? 'bg-red-50 border-red-200 text-red-700'
                 : copyState === 'fallback'
@@ -391,7 +498,16 @@ export default function OverviewView({
             {fallbackPng && (
               <button
                 type="button"
-                onClick={() => triggerOverviewReportDownload(fallbackPng.blob, fallbackPng.fileName)}
+                onClick={() => {
+                  const url = URL.createObjectURL(fallbackPng.blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = fallbackPng.fileName;
+                  document.body.appendChild(a);
+                  a.click();
+                  document.body.removeChild(a);
+                  setTimeout(() => URL.revokeObjectURL(url), 5000);
+                }}
                 className="inline-flex items-center gap-1 font-semibold underline cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
@@ -412,16 +528,26 @@ export default function OverviewView({
         report && (
           <>
             {/* 2. EVENT-WISE VS ACTUAL UNIQUE COMPARISON TABLE */}
-            <section className="border border-slate-300 rounded-lg bg-white overflow-hidden">
-              <div className="bg-[#0f2744] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
-                <h3 className="text-sm font-bold tracking-wide text-white uppercase">
-                  Event-Wise vs Actual Unique Comparison
-                </h3>
-                <div className="flex items-center gap-2">
+            <section className="border border-slate-300 rounded-lg bg-white overflow-hidden w-full max-w-full">
+              <div className="bg-[#0f2744] px-3.5 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <TableSelectCheckbox
+                    tableId="comparison"
+                    label="Event-Wise vs Actual Unique Comparison"
+                  />
+                  <h3 className="text-xs sm:text-sm font-bold tracking-wide text-white uppercase">
+                    Event-Wise vs Actual Unique Comparison
+                  </h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <TableImageActions
+                    tableId="comparison"
+                    label="Event-Wise vs Actual Unique Comparison"
+                  />
                   <button
                     type="button"
                     onClick={() => triggerOverviewTableExport('comparison', 'csv', filters)}
-                    className="inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-medium text-white bg-slate-800 border border-slate-600 rounded hover:bg-slate-700 cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1 min-h-[44px] sm:min-h-[28px] sm:h-7 px-3 sm:px-2.5 text-[11px] font-medium text-white bg-slate-800 border border-slate-600 rounded hover:bg-slate-700 cursor-pointer"
                   >
                     <Download className="w-3 h-3" />
                     CSV
@@ -429,7 +555,7 @@ export default function OverviewView({
                   <button
                     type="button"
                     onClick={() => triggerOverviewTableExport('comparison', 'xlsx', filters)}
-                    className="inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-medium text-emerald-200 bg-emerald-950/60 border border-emerald-700 rounded hover:bg-emerald-900/60 cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1 min-h-[44px] sm:min-h-[28px] sm:h-7 px-3 sm:px-2.5 text-[11px] font-medium text-emerald-200 bg-emerald-950/60 border border-emerald-700 rounded hover:bg-emerald-900/60 cursor-pointer"
                   >
                     <FileSpreadsheet className="w-3 h-3" />
                     Excel
@@ -437,8 +563,12 @@ export default function OverviewView({
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs border-collapse min-w-[680px]">
+              <div className="md:hidden px-3.5 py-1.5 bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500">
+                Swipe table horizontally to view all columns →
+              </div>
+
+              <div className="w-full overflow-x-auto">
+                <table ref={comparisonTableRef} className="w-full text-xs border-collapse min-w-[680px]">
                   <thead className="bg-slate-100 border-b border-slate-300">
                     <tr className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
                       <th className="px-4 py-3 text-left border-r border-slate-200">Metric</th>
@@ -488,16 +618,27 @@ export default function OverviewView({
             </section>
 
             {/* 3. OVERALL CALL PERFORMANCE (DAY / HOUR SWITCH) */}
-            <section className="border border-slate-300 rounded-lg bg-white overflow-hidden">
-              <div className="bg-[#0f2744] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
-                <h3 className="text-sm font-bold tracking-wide text-white uppercase">
-                  Overall Call Performance
-                </h3>
-                <div className="inline-flex items-center p-0.5 bg-slate-800 rounded-md border border-slate-700">
+            <section className="border border-slate-300 rounded-lg bg-white overflow-hidden w-full max-w-full">
+              <div className="bg-[#0f2744] px-3.5 sm:px-5 py-3 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5 sm:gap-3">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <TableSelectCheckbox
+                    tableId="overall-performance"
+                    label="Overall Call Performance"
+                  />
+                  <h3 className="text-xs sm:text-sm font-bold tracking-wide text-white uppercase">
+                    Overall Call Performance
+                  </h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                  <TableImageActions
+                    tableId="overall-performance"
+                    label="Overall Call Performance"
+                  />
+                  <div className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto items-center p-0.5 bg-slate-800 rounded-md border border-slate-700">
                   <button
                     type="button"
                     onClick={() => handleSwitchMode('day')}
-                    className={`px-3.5 py-1.5 text-xs font-bold rounded transition-colors cursor-pointer ${
+                    className={`min-h-[44px] sm:min-h-0 px-3 sm:px-3.5 py-1.5 text-xs font-bold rounded transition-colors cursor-pointer whitespace-nowrap ${
                       overallMode === 'day'
                         ? 'bg-blue-600 text-white shadow-sm'
                         : 'text-slate-300 hover:text-white'
@@ -508,7 +649,7 @@ export default function OverviewView({
                   <button
                     type="button"
                     onClick={() => handleSwitchMode('hour')}
-                    className={`px-3.5 py-1.5 text-xs font-bold rounded transition-colors cursor-pointer ${
+                    className={`min-h-[44px] sm:min-h-0 px-3 sm:px-3.5 py-1.5 text-xs font-bold rounded transition-colors cursor-pointer whitespace-nowrap ${
                       overallMode === 'hour'
                         ? 'bg-blue-600 text-white shadow-sm'
                         : 'text-slate-300 hover:text-white'
@@ -516,10 +657,11 @@ export default function OverviewView({
                   >
                     OVERALL HOUR
                   </button>
+                  </div>
                 </div>
               </div>
 
-              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="px-3.5 sm:px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5 sm:gap-2">
                 <div className="relative w-full sm:w-64">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -527,11 +669,11 @@ export default function OverviewView({
                     value={t1Search}
                     onChange={(e) => setT1Search(e.target.value)}
                     placeholder={overallMode === 'day' ? 'Search date…' : 'Search hour (e.g. 12:00)…'}
-                    className="w-full h-8 pl-8 pr-3 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    className="w-full h-11 sm:h-8 pl-8 pr-3 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className={`text-[11px] font-medium mr-1 ${report.dailyTotalsMatchHourly ? 'text-emerald-700' : 'text-red-700'}`}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`text-[11px] font-medium mr-auto sm:mr-1 ${report.dailyTotalsMatchHourly ? 'text-emerald-700' : 'text-red-700'}`}>
                     {report.dailyTotalsMatchHourly
                       ? 'Daily = Hourly Reconciled'
                       : 'Daily ≠ Hourly Mismatch'}
@@ -545,7 +687,7 @@ export default function OverviewView({
                         filters
                       )
                     }
-                    className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1 min-h-[44px] sm:min-h-[32px] sm:h-8 px-3 sm:px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                     CSV
@@ -559,7 +701,7 @@ export default function OverviewView({
                         filters
                       )
                     }
-                    className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md hover:bg-emerald-100 cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1 min-h-[44px] sm:min-h-[32px] sm:h-8 px-3 sm:px-2.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md hover:bg-emerald-100 cursor-pointer"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
                     Excel
@@ -567,8 +709,12 @@ export default function OverviewView({
                 </div>
               </div>
 
-              <div className="overflow-x-auto max-h-[480px] overflow-y-auto">
-                <table className="w-full text-xs border-collapse min-w-[700px]">
+              <div className="md:hidden px-3.5 py-1.5 bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500">
+                Swipe table horizontally to view all columns →
+              </div>
+
+              <div className="w-full overflow-x-auto max-h-[480px] overflow-y-auto">
+                <table ref={overallTableRef} className="w-full text-xs border-collapse min-w-[700px]">
                   <thead className="bg-slate-100 sticky top-0 z-10 border-b border-slate-300">
                     <tr className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
                       <th
@@ -800,31 +946,43 @@ export default function OverviewView({
             </section>
 
             {/* 4. AGENT-WISE EXACT RECONCILIATION (21 Fixed Agents + Unassigned + TEAM TOTAL) */}
-            <section className="border border-slate-300 rounded-lg bg-white overflow-hidden">
-              <div className="bg-[#0f2744] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
-                <h3 className="text-sm font-bold tracking-wide text-white uppercase">
-                  Agent-Wise Reconciliation
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => setShowReconciliation((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider cursor-pointer ${
-                    report.reconciliationAllPassed ? 'text-emerald-300' : 'text-red-300'
-                  }`}
-                >
-                  {report.reconciliationAllPassed ? (
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                  ) : (
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                  )}
-                  {report.reconciliationAllPassed
-                    ? `All ${report.reconciliationChecks.length} Reconciliation Checks Passed`
-                    : 'Reconciliation Mismatch Detected — Click to Inspect'}
-                </button>
+            <section className="border border-slate-300 rounded-lg bg-white overflow-hidden w-full max-w-full">
+              <div className="bg-[#0f2744] px-3.5 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <TableSelectCheckbox
+                    tableId="agent-reconciliation"
+                    label="Agent-Wise Reconciliation"
+                  />
+                  <h3 className="text-xs sm:text-sm font-bold tracking-wide text-white uppercase">
+                    Agent-Wise Reconciliation
+                  </h3>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <TableImageActions
+                    tableId="agent-reconciliation"
+                    label="Agent-Wise Reconciliation"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowReconciliation((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 min-h-[44px] sm:min-h-0 text-[11px] font-bold uppercase tracking-wider cursor-pointer text-left ${
+                      report.reconciliationAllPassed ? 'text-emerald-300' : 'text-red-300'
+                    }`}
+                  >
+                    {report.reconciliationAllPassed ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    {report.reconciliationAllPassed
+                      ? `All ${report.reconciliationChecks.length} Reconciliation Checks Passed`
+                      : 'Reconciliation Mismatch Detected — Click to Inspect'}
+                  </button>
+                </div>
               </div>
 
               {showReconciliation && (
-                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 space-y-2">
+                <div className="px-3.5 sm:px-4 py-3 bg-slate-50 border-b border-slate-200 space-y-2">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                     {report.reconciliationChecks.map((chk) => (
                       <div
@@ -835,9 +993,9 @@ export default function OverviewView({
                             : 'bg-red-50 border-red-200 text-red-900'
                         }`}
                       >
-                        <div>
+                        <div className="min-w-0">
                           <div className="font-semibold">{chk.label}</div>
-                          <div className="text-[10px] opacity-80 mt-0.5">{chk.detail}</div>
+                          <div className="text-[10px] opacity-80 mt-0.5 break-words">{chk.detail}</div>
                         </div>
                         <div className="font-mono tabular-nums text-right shrink-0">
                           <div className="font-bold">
@@ -851,7 +1009,7 @@ export default function OverviewView({
                     ))}
                   </div>
                   {report.nonRosterAgentNames.length > 0 && (
-                    <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-3 py-2">
+                    <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-3 py-2 break-words">
                       <strong>Non-roster labels grouped under Unassigned:</strong>{' '}
                       {report.nonRosterAgentNames.map((n) => `${n.name} (${n.count})`).join(', ')}
                     </div>
@@ -859,7 +1017,7 @@ export default function OverviewView({
                 </div>
               )}
 
-              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="px-3.5 sm:px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2">
                 <div className="relative w-full sm:w-64">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -867,14 +1025,14 @@ export default function OverviewView({
                     value={t2Search}
                     onChange={(e) => setT2Search(e.target.value)}
                     placeholder="Search agent name…"
-                    className="w-full h-8 pl-8 pr-3 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    className="w-full h-11 sm:h-8 pl-8 pr-3 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() => triggerOverviewTableExport('agents', 'csv', filters)}
-                    className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 cursor-pointer"
+                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1 min-h-[44px] sm:min-h-[32px] sm:h-8 px-3 sm:px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                     CSV
@@ -882,7 +1040,7 @@ export default function OverviewView({
                   <button
                     type="button"
                     onClick={() => triggerOverviewTableExport('agents', 'xlsx', filters)}
-                    className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md hover:bg-emerald-100 cursor-pointer"
+                    className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1 min-h-[44px] sm:min-h-[32px] sm:h-8 px-3 sm:px-2.5 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md hover:bg-emerald-100 cursor-pointer"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
                     Excel
@@ -890,8 +1048,12 @@ export default function OverviewView({
                 </div>
               </div>
 
-              <div className="overflow-x-auto max-h-[680px] overflow-y-auto">
-                <table className="w-full text-xs border-collapse min-w-[1040px]">
+              <div className="md:hidden px-3.5 py-1.5 bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500">
+                Swipe horizontally to view metrics · Tap any agent or value for details →
+              </div>
+
+              <div className="w-full overflow-x-auto max-h-[680px] overflow-y-auto">
+                <table ref={agentTableRef} className="w-full text-xs border-collapse min-w-[1040px]">
                   <thead className="bg-slate-100 sticky top-0 z-10 border-b border-slate-300">
                     <tr className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
                       <th className="px-4 py-3 text-left border-r border-slate-200 select-none whitespace-nowrap sticky left-0 bg-slate-100 z-20">
@@ -1051,17 +1213,21 @@ export default function OverviewView({
                       sortedAgents.map((agent, idx) => (
                         <tr
                           key={agent.agentName}
-                          className={`${
+                          className={`group ${
                             agent.isUnassignedRow
-                              ? 'bg-orange-50/70'
+                              ? 'bg-orange-50'
                               : idx % 2 === 1
-                              ? 'bg-slate-50/70'
+                              ? 'bg-slate-50'
                               : 'bg-white'
-                          } hover:bg-blue-50/40 transition-colors`}
+                          } hover:bg-blue-50 transition-colors`}
                         >
                           <td
-                            className={`px-4 py-2.5 border-r border-slate-200 whitespace-nowrap font-semibold sticky left-0 bg-inherit ${
-                              agent.isUnassignedRow ? 'text-orange-900 font-bold' : 'text-slate-900'
+                            className={`px-3.5 sm:px-4 py-3 lg:py-2.5 border-r border-slate-200 whitespace-nowrap font-semibold sticky left-0 z-10 ${
+                              agent.isUnassignedRow
+                                ? 'bg-orange-50 group-hover:bg-blue-50 text-orange-900 font-bold'
+                                : idx % 2 === 1
+                                ? 'bg-slate-50 group-hover:bg-blue-50 text-slate-900'
+                                : 'bg-white group-hover:bg-blue-50 text-slate-900'
                             }`}
                           >
                             <button
@@ -1222,7 +1388,7 @@ export default function OverviewView({
                   </tbody>
                   <tfoot className="border-t-2 border-slate-400 bg-[#0f2744] text-white font-extrabold">
                     <tr>
-                      <td className="px-4 py-3 text-left border-r border-slate-700 whitespace-nowrap sticky left-0 bg-[#0f2744]">
+                      <td className="px-3.5 sm:px-4 py-3 text-left border-r border-slate-700 whitespace-nowrap sticky left-0 z-10 bg-[#0f2744]">
                         <button
                           type="button"
                           onClick={() => openDrilldown({ metric: 'agent_directory' })}

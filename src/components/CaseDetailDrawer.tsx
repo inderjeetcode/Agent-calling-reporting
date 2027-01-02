@@ -52,33 +52,33 @@ export default function CaseDetailDrawer({ item, onClose, onSaved }: CaseDetailD
       aria-modal="true"
       aria-label="Missed Call Detail History"
     >
-      <div className="w-full max-w-xl bg-white h-full shadow-2xl flex flex-col">
+      <div className="w-full md:max-w-xl bg-white h-[100dvh] shadow-2xl flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="p-5 border-b border-slate-200 flex items-start justify-between gap-3">
-          <div>
-            <div className="text-[11px] font-medium text-slate-500">
+        <div className="p-4 sm:p-5 border-b border-slate-200 flex items-start justify-between gap-3 shrink-0">
+          <div className="min-w-0">
+            <div className="text-[11px] font-medium text-slate-500 break-words">
               {item.classification} · {item.exclusiveBucket} · {item.department}
             </div>
-            <h3 className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+            <h3 className="text-base sm:text-lg font-bold font-mono tabular-nums text-slate-900 mt-0.5 break-all">
               {item.phoneDisplay}
             </h3>
             {item.contactName && (
-              <div className="text-xs text-slate-600">{item.contactName}</div>
+              <div className="text-xs text-slate-600 break-words">{item.contactName}</div>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 text-slate-500 hover:text-slate-900 rounded cursor-pointer"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md cursor-pointer shrink-0"
             aria-label="Close detail panel"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 space-y-6">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-6">
           {/* Case Summary */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pb-5 border-b border-slate-200 text-xs">
+          <div className="grid grid-cols-1 min-[360px]:grid-cols-2 sm:grid-cols-3 gap-3 pb-5 border-b border-slate-200 text-xs">
             <div>
               <div className="text-slate-500">Lead Owner</div>
               <div className="font-semibold text-slate-900 mt-0.5">{item.leadOwner}</div>
@@ -192,7 +192,7 @@ export default function CaseDetailDrawer({ item, onClose, onSaved }: CaseDetailD
                       <Icon className="w-3.5 h-3.5" />
                     </div>
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
                         <span className="text-xs font-semibold text-slate-900">{label}</span>
                         <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
                           {ev.dateIst} · {ev.timeIst}
@@ -230,7 +230,7 @@ export default function CaseDetailDrawer({ item, onClose, onSaved }: CaseDetailD
                 <select
                   value={followUpStatus}
                   onChange={(e) => setFollowUpStatus(e.target.value as FollowUpStatus)}
-                  className="w-full h-9 px-2.5 text-xs border border-slate-200 rounded-md bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full h-11 sm:h-9 px-2.5 text-xs border border-slate-200 rounded-md bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                 >
                   {FOLLOW_UP_STATUSES.map((s) => (
                     <option key={s} value={s}>
@@ -247,7 +247,7 @@ export default function CaseDetailDrawer({ item, onClose, onSaved }: CaseDetailD
                   type="text"
                   value={updatedBy}
                   onChange={(e) => setUpdatedBy(e.target.value)}
-                  className="w-full h-9 px-2.5 text-xs border border-slate-200 rounded-md bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className="w-full h-11 sm:h-9 px-2.5 text-xs border border-slate-200 rounded-md bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
               </div>
             </div>
@@ -270,7 +270,7 @@ export default function CaseDetailDrawer({ item, onClose, onSaved }: CaseDetailD
               type="button"
               disabled={saving}
               onClick={handleSave}
-              className="inline-flex items-center gap-1.5 h-9 px-4 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-11 sm:h-9 px-4 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
             >
               <Save className="w-3.5 h-3.5" />
               {saving ? 'Saving...' : 'Save Follow-Up'}

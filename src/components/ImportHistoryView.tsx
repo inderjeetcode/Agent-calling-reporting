@@ -11,6 +11,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { ImportBatch, PaginatedImportsResponse } from '../../shared/constants.ts';
+import { useReportImage } from '../context/ReportImageContext.tsx';
 import {
   ApiError,
   apiConfirmImport,
@@ -21,6 +22,8 @@ import {
   type ImportConfirmResponse,
   type ImportPreviewResponse,
 } from '../lib/api.ts';
+import { buildImportHistorySection } from '../lib/offscreenTableBuilders.ts';
+import TableImageActions, { TableSelectCheckbox } from './TableImageActions.tsx';
 
 interface ImportHistoryViewProps {
   mode: 'import' | 'history';
@@ -94,6 +97,24 @@ export default function ImportHistoryView({
   const [deleting, setDeleting] = useState(false);
   const [deleteMsg, setDeleteMsg] = useState('');
 
+  const { registerLiveTable, captureCustomSections } = useReportImage();
+  const previewTableRef = useRef<HTMLTableElement>(null);
+
+  const loadAllBatches = useCallback(async (): Promise<ImportBatch[]> => {
+    const byId = new Map<string, ImportBatch>();
+    let currentPage = 1;
+    let totalPages = 1;
+    do {
+      const res = await apiGetImports(currentPage, 100);
+      for (const item of res.items) {
+        byId.set(item.id, item);
+      }
+      totalPages = Math.max(1, res.totalPages);
+      currentPage += 1;
+    } while (currentPage <= totalPages && currentPage <= 50);
+    return Array.from(byId.values());
+  }, []);
+
   const loadHistory = useCallback(async () => {
     setHistoryLoading(true);
     setHistoryError('');
@@ -112,6 +133,39 @@ export default function ImportHistoryView({
       loadHistory();
     }
   }, [mode, loadHistory, refreshToken]);
+
+  useEffect(() => {
+    return registerLiveTable('import-history', async () => {
+      const allBatches = await loadAllBatches();
+      return buildImportHistorySection(allBatches);
+    });
+  }, [registerLiveTable, loadAllBatches]);
+
+  const handleCapturePreview = useCallback(
+    async (action: 'copy' | 'download') => {
+      if (!preview || !previewTableRef.current) return;
+      const title = `Import File Preview — ${preview.fileName}`;
+      await captureCustomSections(
+        [
+          {
+            id: 'import-preview',
+            title,
+            subtitle: `Format: ${preview.format.toUpperCase()} · Showing ${preview.previewRows.length} preview rows of ${preview.totalRows.toLocaleString()} detected`,
+            badgeText: fileType === 'missed_call_details' ? 'MISSED CALL DETAILS' : 'CALL RECORDS',
+            tableEl: previewTableRef.current,
+            minWidth: 780,
+          },
+        ],
+        {
+          reportTitle: title,
+          subtitle: `Pre-import column preview · ${preview.validationPreview.validRows} valid ready`,
+        },
+        action,
+        title
+      );
+    },
+    [preview, fileType, captureCustomSections]
+  );
 
   const handleFileChange = async (file: File | null) => {
     if (!file) return;
@@ -214,39 +268,39 @@ export default function ImportHistoryView({
 
   if (mode === 'import') {
     return (
-      <div className="space-y-5">
+      <div className="space-y-4 sm:space-y-5 min-w-0 w-full">
         <section className="bg-white border border-slate-300 rounded-lg overflow-hidden">
-          <div className="bg-[#0f2744] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-bold tracking-wide text-white uppercase">
+          <div className="bg-[#0f2744] px-3.5 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="text-xs sm:text-sm font-bold tracking-wide text-white uppercase">
                 Data Import — MyOperator CSV / Excel XLSX
               </h2>
-              <p className="text-[11px] text-blue-200 mt-0.5">
+              <p className="text-[11px] text-blue-200 mt-0.5 break-words">
                 SHA-256 file fingerprint + record UID deduplication protect against duplicate uploads.
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 w-full sm:w-auto">
               <a
                 href="/api/export/template?type=call_records"
-                className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-white bg-slate-800 border border-slate-600 rounded hover:bg-slate-700"
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[32px] sm:h-8 px-2.5 text-xs font-medium text-white bg-slate-800 border border-slate-600 rounded hover:bg-slate-700 whitespace-nowrap"
               >
-                <Download className="w-3.5 h-3.5" />
+                <Download className="w-3.5 h-3.5 shrink-0" />
                 Call Records Template
               </a>
               <a
                 href="/api/export/template?type=missed_call_details"
-                className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-white bg-slate-800 border border-slate-600 rounded hover:bg-slate-700"
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[32px] sm:h-8 px-2.5 text-xs font-medium text-white bg-slate-800 border border-slate-600 rounded hover:bg-slate-700 whitespace-nowrap"
               >
-                <Download className="w-3.5 h-3.5" />
+                <Download className="w-3.5 h-3.5 shrink-0" />
                 Missed Call Template
               </a>
             </div>
           </div>
 
-          <div className="p-5 space-y-5">
-            <div className="border-2 border-dashed border-slate-300 rounded-lg p-7 text-center bg-slate-50 hover:border-blue-400 transition-colors">
+          <div className="p-3.5 sm:p-5 space-y-4 sm:space-y-5">
+            <div className="border-2 border-dashed border-slate-300 rounded-lg p-4 sm:p-7 text-center bg-slate-50 hover:border-blue-400 transition-colors">
               <FileSpreadsheet className="w-9 h-9 text-slate-400 mx-auto mb-2" />
-              <p className="text-xs font-semibold text-slate-800">
+              <p className="text-xs font-semibold text-slate-800 break-words">
                 Select a MyOperator Call Records or Missed Call Details file (.csv, .xlsx, .xls)
               </p>
               <p className="text-[11px] text-slate-500 mt-1">Maximum file size: 15 MB · Transactional insert</p>
@@ -260,29 +314,31 @@ export default function ImportHistoryView({
               />
               <label
                 htmlFor="pulseline-import-file"
-                className="mt-3 inline-flex items-center gap-1.5 h-9 px-4 text-xs font-semibold text-white bg-blue-600 rounded-md hover:bg-blue-700 cursor-pointer"
+                className="mt-3 w-full sm:w-auto inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[36px] sm:h-9 px-4 text-xs font-semibold text-white bg-blue-600 rounded-md hover:bg-blue-700 cursor-pointer"
               >
-                <Upload className="w-3.5 h-3.5" />
+                <Upload className="w-3.5 h-3.5 shrink-0" />
                 {busy && !preview ? 'Analyzing file…' : 'Choose CSV / Excel File'}
               </label>
             </div>
 
             {error && (
-              <div className="p-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-700">
+              <div className="p-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-700 break-words">
                 {error}
               </div>
             )}
 
             {result && (
-              <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-md space-y-3">
+              <div className="p-3.5 sm:p-4 bg-emerald-50 border border-emerald-200 rounded-md space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-emerald-900 font-semibold text-sm">
-                  <span className="inline-flex items-center gap-2">
-                    <CheckCircle2 className="w-4 h-4" />
-                    Import Completed — Batch ID: <span className="font-mono">{result.batch.id}</span>
+                  <span className="inline-flex items-start gap-2 min-w-0 break-all">
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      Import Completed — Batch ID: <span className="font-mono break-all">{result.batch.id}</span>
+                    </span>
                   </span>
-                  <span className="text-xs font-medium">{result.batch.fileName}</span>
+                  <span className="text-xs font-medium break-all">{result.batch.fileName}</span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5 text-xs">
                   <div>
                     <div className="text-slate-500">Total Rows</div>
                     <div className="font-mono font-bold text-slate-900">{result.summary.totalRows}</div>
@@ -337,20 +393,20 @@ export default function ImportHistoryView({
                   </div>
                 )}
 
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="text-xs text-slate-700">
-                    <span className="font-semibold text-slate-900">{preview.fileName}</span> · Format:{' '}
+                <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5 sm:gap-3">
+                  <div className="text-xs text-slate-700 break-words">
+                    <span className="font-semibold text-slate-900 break-all">{preview.fileName}</span> · Format:{' '}
                     <span className="font-mono uppercase">{preview.format}</span> ·{' '}
                     <span className="font-mono tabular-nums">{preview.totalRows}</span> rows detected
                   </div>
-                  <div className="flex items-center gap-2 text-xs">
-                    <span className="text-slate-500">Import Schema:</span>
+                  <div className="flex items-center gap-2 text-xs w-full sm:w-auto">
+                    <span className="text-slate-500 whitespace-nowrap">Import Schema:</span>
                     <select
                       value={fileType}
                       onChange={(e) =>
                         setFileType(e.target.value as 'call_records' | 'missed_call_details')
                       }
-                      className="h-8 px-2 border border-slate-300 rounded bg-white text-xs"
+                      className="flex-1 sm:flex-initial h-11 sm:h-8 px-2 border border-slate-300 rounded bg-white text-xs"
                     >
                       <option value="call_records">MyOperator Call Records</option>
                       <option value="missed_call_details">Missed Call Details</option>
@@ -358,7 +414,7 @@ export default function ImportHistoryView({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 p-3 bg-slate-50 border border-slate-200 rounded-md text-xs">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-md text-xs">
                   <div>
                     <div className="text-slate-500">Total</div>
                     <div className="font-mono font-bold text-slate-900">{preview.totalRows}</div>
@@ -411,7 +467,7 @@ export default function ImportHistoryView({
                           onChange={(e) =>
                             setMapping((prev) => ({ ...prev, [field.key]: e.target.value }))
                           }
-                          className="w-full h-8 px-2 text-xs border border-slate-300 rounded bg-white"
+                          className="w-full h-11 sm:h-8 px-2 text-xs border border-slate-300 rounded bg-white"
                         >
                           <option value="">— Skip column —</option>
                           {preview.headers.map((h) => (
@@ -425,8 +481,19 @@ export default function ImportHistoryView({
                   </div>
                 </div>
 
-                <div className="overflow-x-auto border border-slate-200 rounded-md max-h-56">
-                  <table className="w-full text-[11px]">
+                <div className="border border-slate-200 rounded-md overflow-hidden">
+                  <div className="bg-slate-100 px-3 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wide text-slate-700">
+                      File Preview ({preview.previewRows.length} of {preview.totalRows.toLocaleString()} rows)
+                    </span>
+                    <TableImageActions
+                      label="Import File Preview"
+                      variant="light"
+                      onCustomCapture={handleCapturePreview}
+                    />
+                  </div>
+                  <div className="overflow-x-auto max-h-56">
+                    <table ref={previewTableRef} className="w-full text-[11px]">
                     <thead className="sticky top-0 bg-slate-100 border-b border-slate-200 text-slate-700">
                       <tr>
                         {preview.headers.map((h) => (
@@ -450,10 +517,11 @@ export default function ImportHistoryView({
                         </tr>
                       ))}
                     </tbody>
-                  </table>
+                    </table>
+                  </div>
                 </div>
 
-                <div className="flex items-center justify-end gap-2">
+                <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => {
@@ -461,7 +529,7 @@ export default function ImportHistoryView({
                       setSelectedFile(null);
                       if (fileInputRef.current) fileInputRef.current.value = '';
                     }}
-                    className="h-9 px-3 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
+                    className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] sm:h-9 px-3 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
                   >
                     Cancel
                   </button>
@@ -469,7 +537,7 @@ export default function ImportHistoryView({
                     type="button"
                     disabled={busy || Boolean(preview.duplicateFileBatch)}
                     onClick={handleConfirmImport}
-                    className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
+                    className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] sm:h-9 px-4 text-xs font-semibold text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
                   >
                     {busy ? 'Importing…' : `Confirm Import (${preview.validationPreview.validRows} valid rows)`}
                   </button>
@@ -488,40 +556,58 @@ export default function ImportHistoryView({
   const batches = historyData?.items ?? [];
 
   return (
-    <div className="space-y-5">
-      <section className="bg-white border border-slate-300 rounded-lg overflow-hidden">
-        <div className="bg-[#0f2744] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-bold tracking-wide text-white uppercase">
-              Import History &amp; Batch Management
-            </h2>
-            <p className="text-[11px] text-blue-200 mt-0.5">
-              Deleting a batch permanently removes only records imported under that Batch ID (filtered by Upload Date, not Call Date).
-            </p>
+    <div className="space-y-4 sm:space-y-5 min-w-0 w-full">
+      <section className="bg-white border border-slate-300 rounded-lg overflow-hidden w-full max-w-full">
+        <div className="bg-[#0f2744] px-3.5 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-1.5 min-w-0">
+            <TableSelectCheckbox
+              tableId="import-history"
+              label="Import History & Batch Management"
+              variant="dark"
+            />
+            <div className="min-w-0">
+              <h2 className="text-xs sm:text-sm font-bold tracking-wide text-white uppercase">
+                Import History &amp; Batch Management
+              </h2>
+              <p className="text-[11px] text-blue-200 mt-0.5 break-words">
+                Deleting a batch permanently removes only records imported under that Batch ID (filtered by Upload Date, not Call Date).
+              </p>
+            </div>
           </div>
-          <button
-            type="button"
-            disabled={reprocessing}
-            onClick={() => requireAdminAuth('reprocess historical call records', executeReprocess)}
-            className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-white bg-slate-800 border border-slate-600 rounded hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${reprocessing ? 'animate-spin' : ''}`} />
-            {reprocessing ? 'Reprocessing…' : 'Reprocess Records'}
-          </button>
+          <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 w-full sm:w-auto">
+            <TableImageActions
+              tableId="import-history"
+              label="Import History & Batch Management"
+              variant="dark"
+            />
+            <button
+              type="button"
+              disabled={reprocessing}
+              onClick={() => requireAdminAuth('reprocess historical call records', executeReprocess)}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-[28px] sm:h-7 px-3 text-[11px] font-medium text-white bg-slate-800 border border-slate-600 rounded hover:bg-slate-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${reprocessing ? 'animate-spin' : ''}`} />
+              {reprocessing ? 'Reprocessing…' : 'Reprocess Records'}
+            </button>
+          </div>
         </div>
 
         {(reprocessMsg || deleteMsg) && (
-          <div className="px-5 py-2.5 bg-emerald-50 border-b border-emerald-200 text-xs text-emerald-800 font-medium">
+          <div className="px-3.5 sm:px-5 py-2.5 bg-emerald-50 border-b border-emerald-200 text-xs text-emerald-800 font-medium break-words">
             {deleteMsg || reprocessMsg}
           </div>
         )}
         {historyError && (
-          <div className="px-5 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-700">
+          <div className="px-3.5 sm:px-5 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-700 break-words">
             {historyError}
           </div>
         )}
 
-        <div className="overflow-x-auto">
+        <div className="md:hidden px-3.5 py-1.5 bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500">
+          Swipe horizontally to view all columns and delete actions →
+        </div>
+
+        <div className="w-full overflow-x-auto">
           <table className="w-full text-xs border-collapse min-w-[960px]">
             <thead className="bg-slate-100 border-b border-slate-300 text-slate-700">
               <tr className="text-[11px] font-bold uppercase tracking-wider">
@@ -607,7 +693,7 @@ export default function ImportHistoryView({
                       <button
                         type="button"
                         onClick={() => setDeleteTarget(b)}
-                        className="inline-flex items-center gap-1 h-7 px-2.5 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-100 cursor-pointer"
+                        className="inline-flex items-center justify-center gap-1 min-h-[44px] sm:min-h-[28px] sm:h-7 min-w-[44px] px-3 sm:px-2.5 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded hover:bg-red-100 cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" />
                         Delete
@@ -622,18 +708,18 @@ export default function ImportHistoryView({
 
         {/* Pagination Footer */}
         {historyData && historyData.total > 0 && (
-          <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+          <div className="px-3.5 sm:px-5 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2.5 text-xs text-slate-600">
             <span>
-              Showing page <strong className="font-mono">{historyData.page}</strong> of{' '}
+              Page <strong className="font-mono">{historyData.page}</strong> of{' '}
               <strong className="font-mono">{historyData.totalPages}</strong> (
-              <strong className="font-mono">{historyData.total}</strong> total batch(es))
+              <strong className="font-mono">{historyData.total}</strong> batch(es))
             </span>
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 disabled={historyData.page <= 1}
                 onClick={() => setPage((p) => Math.max(1, p - 1))}
-                className="inline-flex items-center gap-1 h-8 px-2.5 border border-slate-300 bg-white rounded hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                className="inline-flex items-center gap-1 min-h-[44px] sm:min-h-[32px] sm:h-8 px-3 sm:px-2.5 border border-slate-300 bg-white rounded hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
                 Prev
@@ -642,7 +728,7 @@ export default function ImportHistoryView({
                 type="button"
                 disabled={historyData.page >= historyData.totalPages}
                 onClick={() => setPage((p) => p + 1)}
-                className="inline-flex items-center gap-1 h-8 px-2.5 border border-slate-300 bg-white rounded hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                className="inline-flex items-center gap-1 min-h-[44px] sm:min-h-[32px] sm:h-8 px-3 sm:px-2.5 border border-slate-300 bg-white rounded hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
               >
                 Next
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -654,25 +740,25 @@ export default function ImportHistoryView({
 
       {/* Delete Batch Confirmation Dialog */}
       {deleteTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-md bg-white border border-slate-300 rounded-lg shadow-xl overflow-hidden">
-            <div className="bg-red-700 px-5 py-3 text-white font-bold text-sm flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4" />
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 sm:p-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto bg-white border border-slate-300 rounded-lg shadow-xl">
+            <div className="bg-red-700 px-4 sm:px-5 py-3 text-white font-bold text-sm flex items-center gap-2 sticky top-0">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
               Confirm Individual Batch Deletion
             </div>
-            <div className="p-5 space-y-3 text-xs text-slate-700">
+            <div className="p-4 sm:p-5 space-y-3 text-xs text-slate-700">
               <p>
                 You are about to permanently delete this uploaded batch and{' '}
                 <strong>only the call records linked to its Batch ID</strong>. Other batches will remain untouched.
               </p>
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-1.5">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded space-y-1.5 break-words">
                 <div>
                   <span className="text-slate-500">File Name:</span>{' '}
-                  <strong className="text-slate-900">{deleteTarget.fileName}</strong>
+                  <strong className="text-slate-900 break-all">{deleteTarget.fileName}</strong>
                 </div>
                 <div>
                   <span className="text-slate-500">Batch ID:</span>{' '}
-                  <span className="font-mono font-semibold text-slate-900">{deleteTarget.id}</span>
+                  <span className="font-mono font-semibold text-slate-900 break-all">{deleteTarget.id}</span>
                 </div>
                 <div>
                   <span className="text-slate-500">Upload Date (NOT Call Date):</span>{' '}
@@ -685,12 +771,12 @@ export default function ImportHistoryView({
                   </strong>
                 </div>
               </div>
-              <div className="flex items-center justify-end gap-2 pt-2">
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2 pt-2">
                 <button
                   type="button"
                   disabled={deleting}
                   onClick={() => setDeleteTarget(null)}
-                  className="h-9 px-3.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] sm:h-9 px-3.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -702,7 +788,7 @@ export default function ImportHistoryView({
                       executeDeleteBatch(deleteTarget)
                     )
                   }
-                  className="h-9 px-4 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-md cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] sm:h-9 px-4 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-md cursor-pointer"
                 >
                   {deleting ? 'Deleting…' : 'Delete Only This Batch'}
                 </button>
