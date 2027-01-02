@@ -9,6 +9,7 @@ import {
   APPROVED_AGENTS,
   FOLLOW_UP_STATUSES,
   type AdminStatusResponse,
+  type AgentDrilldownMetric,
   type CallbackCategory,
   type DrilldownKind,
   type FilterParams,
@@ -17,6 +18,10 @@ import {
 } from '../shared/constants.ts';
 import { buildCentralDashboardPayload } from './centralEngine.ts';
 import {
+  buildAgentDrilldownPayload,
+  VALID_AGENT_DRILLDOWN_METRICS,
+} from './drilldownEngine.ts';
+import {
   DatabaseConfigError,
   checkDatabaseHealth,
   clearAllData,
@@ -24,6 +29,7 @@ import {
   findBatchByFingerprint,
   getAllDataSnapshot,
   getImportBatchesPaginated,
+  getScopedDataSnapshot,
   insertCallRecordsIdempotent,
   saveAgentMapping,
   saveLeadOverrideWithAudit,
@@ -561,6 +567,168 @@ export function createApiApp(): Express {
         }
       );
       res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const parseAgentDrilldownQuery = (query: Record<string, unknown>) => {
+    const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+    const metricRaw = str(query.metric) ?? '';
+    if (!VALID_AGENT_DRILLDOWN_METRICS.has(metricRaw as AgentDrilldownMetric)) return null;
+    const hourRaw = query.hour !== undefined && query.hour !== '' ? Number(query.hour) : undefined;
+    const pageRaw = Number(query.page);
+    const pageSizeRaw = Number(query.pageSize);
+    return {
+      metric: metricRaw as AgentDrilldownMetric,
+      agent: str(query.agent),
+      mode: (query.mode === 'hour' ? 'hour' : 'day') as 'day' | 'hour',
+      dateKey: str(query.dateKey),
+      hour:
+        hourRaw !== undefined && Number.isFinite(hourRaw)
+          ? Math.max(0, Math.min(23, Math.floor(hourRaw)))
+          : undefined,
+      search: str(query.search),
+      filterDate: str(query.filterDate),
+      filterAgent: str(query.filterAgent),
+      filterStatus: str(query.filterStatus),
+      sortBy: str(query.sortBy),
+      sortDir: (query.sortDir === 'asc' ? 'asc' : 'desc') as 'asc' | 'desc',
+      page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
+      pageSize:
+        Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1 && pageSizeRaw <= 200
+          ? Math.floor(pageSizeRaw)
+          : 25,
+    };
+  };
+
+  app.get('/api/agent-drilldown', async (req, res, next) => {
+    try {
+      const parsed = parseAgentDrilldownQuery(req.query as Record<string, unknown>);
+      if (!parsed) {
+        res.status(400).json({ error: 'Invalid agent drilldown metric requested.' });
+        return;
+      }
+      const filters = parseFilters(req.query as Record<string, unknown>);
+      const scoped = await getScopedDataSnapshot({
+        startDate: filters.startDate,
+        endDate: filters.endDate,
+      });
+      const payload = buildAgentDrilldownPayload(
+        scoped.periodRecords,
+        scoped.followUpRecords,
+        scoped.agentMappings,
+        scoped.settings,
+        filters,
+        parsed
+      );
+      res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/export/agent-drilldown', async (req, res, next) => {
+    try {
+      const parsed = parseAgentDrilldownQuery(req.query as Record<string, unknown>);
+      if (!parsed) {
+        res.status(400).json({ error: 'Invalid agent drilldown export metric.' });
+        return;
+      }
+      const format = req.query.format === 'xlsx' ? 'xlsx' : 'csv';
+      const filters = parseFilters(req.query as Record<string, unknown>);
+      const scoped = await getScopedDataSnapshot({
+        startDate: filters.startDate,
+        endDate: filters.endDate,
+      });
+      const payload = buildAgentDrilldownPayload(
+        scoped.periodRecords,
+        scoped.followUpRecords,
+        scoped.agentMappings,
+        scoped.settings,
+        filters,
+        { ...parsed, skipPagination: true }
+      );
+
+      let rows: Record<string, unknown>[] = [];
+      if (payload.rowType === 'agents') {
+        rows = payload.agents.map((a) => ({
+          'Agent Name': a.agentName,
+          Extension: a.extension,
+          'Total Call Events': a.totalCallEvents,
+          'Total Unique Customers': a.totalUniqueCustomers,
+          'Event-wise Missed Calls': a.eventWiseMissedCalls,
+          'Actual Unique Missed Customers': a.actualUniqueMissedCustomers,
+          'Recovered Unique Customers': a.recoveredUniqueCustomers,
+          'Lost Unique Customers': a.lostUniqueCustomers,
+          'Received Calls': a.receivedCalls,
+          'Recovery %': a.recoveryPercentage === null ? 'N/A' : `${a.recoveryPercentage}%`,
+          'Avg Recovery Time': formatAvgDuration(a.avgRecoverySeconds),
+        }));
+      } else if (payload.rowType === 'customers') {
+        rows = payload.customers.map((c) => ({
+          'Customer Phone Number': c.phoneDisplay,
+          'Customer Name': c.contactName || '—',
+          'Call Date': c.callDate,
+          'Call Time': c.callTime,
+          'Missed Call Events': c.missedEventsCount,
+          'Missed Call Agent': c.missedCallAgent,
+          'Receiving Agent': c.receivingAgent ?? '—',
+          'Recovery Agent': c.recoveryAgent ?? '—',
+          'Receiving Call Date/Time': c.receivingCallLabel ?? '—',
+          'Recovery Date/Time': c.recoveryCallLabel ?? '—',
+          'Recovery Status': c.recoveryStatus,
+          'Recovery Time': formatAvgDuration(c.recoverySeconds),
+        }));
+      } else if (
+        payload.metric === 'unassigned_records' ||
+        payload.selectedAgent === 'Unassigned'
+      ) {
+        rows = payload.events.map((e) => ({
+          'Customer Number': e.phoneDisplay,
+          'Customer Name': e.contactName || '—',
+          'Original Agent Name': e.originalAgentName,
+          Reason: e.unassignedReason ?? '—',
+          'Call Date': e.callDate,
+          'Call Time': e.callTime,
+          'Missed Call Agent': e.missedCallAgent,
+          'Receiving Agent': e.receivingAgent ?? '—',
+          'Recovery Agent': e.recoveryAgent ?? '—',
+          'Call Status': e.callStatus,
+          'Import Batch ID': e.importBatchId,
+        }));
+      } else {
+        rows = payload.events.map((e) => ({
+          'Customer Phone Number': e.phoneDisplay,
+          'Customer Name': e.contactName || '—',
+          'Call Date': e.callDate,
+          'Call Time': e.callTime,
+          Hour: e.hourRangeLabel,
+          Direction: e.direction,
+          'Call Event': e.callEvent,
+          'Call Status': e.callStatus,
+          Agent: e.agentName,
+          'Missed Call Agent': e.missedCallAgent,
+          'Receiving Agent': e.receivingAgent ?? '—',
+          'Recovery Agent': e.recoveryAgent ?? '—',
+          'Recovery Status': e.recoveryStatus,
+          'Recovery Time': formatAvgDuration(e.recoverySeconds),
+          Department: e.department,
+          'Import Batch ID': e.importBatchId,
+          Note: e.note,
+        }));
+      }
+
+      const safeSlug = `${parsed.agent || 'team'}_${parsed.metric}`
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_');
+      sendTabularExport(
+        res,
+        rows,
+        `pulseline_drilldown_${safeSlug}`,
+        format,
+        payload.title.slice(0, 31)
+      );
     } catch (err) {
       next(err);
     }

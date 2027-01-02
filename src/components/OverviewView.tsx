@@ -29,6 +29,7 @@ import {
   triggerOverviewReportDownload,
   type OverallViewMode,
 } from '../lib/overviewReportImage.ts';
+import AgentDrilldownDrawer, { type DrilldownNavTarget } from './AgentDrilldownDrawer.tsx';
 import OverviewDrilldownDrawer from './OverviewDrilldownDrawer.tsx';
 
 interface OverviewViewProps {
@@ -76,6 +77,23 @@ export default function OverviewView({
   const [fallbackPng, setFallbackPng] = useState<{ blob: Blob; fileName: string } | null>(null);
 
   const [drilldown, setDrilldown] = useState<OverviewDrilldownParams | null>(null);
+  const [agentDrillStack, setAgentDrillStack] = useState<DrilldownNavTarget[]>([]);
+
+  const openDrilldown = (target: DrilldownNavTarget) => {
+    setAgentDrillStack([{ ...target, mode: target.mode ?? overallMode }]);
+  };
+
+  const navigateDrilldown = (next: DrilldownNavTarget) => {
+    setAgentDrillStack((prev) => [...prev, { ...next, mode: next.mode ?? overallMode }]);
+  };
+
+  const backDrilldown = () => {
+    setAgentDrillStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : []));
+  };
+
+  const closeDrilldown = () => {
+    setAgentDrillStack([]);
+  };
 
   const handleApplyFilter = () => {
     onApplyFilters({
@@ -560,19 +578,41 @@ export default function OverviewView({
                         {overallMode === 'day' ? 'Date' : 'Hour'}
                         {renderSortIcon(t1SortCol, 'key', t1SortDir)}
                       </th>
-                      <th
-                        onClick={() => toggleT1Sort('incoming')}
-                        className="px-4 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap"
-                      >
-                        Total Incoming Calls
-                        {renderSortIcon(t1SortCol, 'incoming', t1SortDir)}
+                      <th className="px-4 py-3 text-right border-r border-slate-200 select-none whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'overall_incoming', mode: overallMode })}
+                          className="uppercase tracking-wider font-bold text-slate-700 hover:text-blue-700 hover:underline cursor-pointer"
+                          title="View all incoming call records"
+                        >
+                          Total Incoming Calls
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleT1Sort('incoming')}
+                          className="inline-flex align-middle cursor-pointer"
+                          aria-label="Sort by Total Incoming Calls"
+                        >
+                          {renderSortIcon(t1SortCol, 'incoming', t1SortDir)}
+                        </button>
                       </th>
-                      <th
-                        onClick={() => toggleT1Sort('missed')}
-                        className="px-4 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap"
-                      >
-                        Total Missed Calls
-                        {renderSortIcon(t1SortCol, 'missed', t1SortDir)}
+                      <th className="px-4 py-3 text-right border-r border-slate-200 select-none whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'overall_missed', mode: overallMode })}
+                          className="uppercase tracking-wider font-bold text-slate-700 hover:text-red-700 hover:underline cursor-pointer"
+                          title="View all missed call events"
+                        >
+                          Total Missed Calls
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleT1Sort('missed')}
+                          className="inline-flex align-middle cursor-pointer"
+                          aria-label="Sort by Total Missed Calls"
+                        >
+                          {renderSortIcon(t1SortCol, 'missed', t1SortDir)}
+                        </button>
                       </th>
                       <th
                         onClick={() => toggleT1Sort('pct')}
@@ -581,12 +621,23 @@ export default function OverviewView({
                         Missed Percentage
                         {renderSortIcon(t1SortCol, 'pct', t1SortDir)}
                       </th>
-                      <th
-                        onClick={() => toggleT1Sort('avg')}
-                        className="px-4 py-3 text-right cursor-pointer select-none whitespace-nowrap"
-                      >
-                        Average Recovery Time
-                        {renderSortIcon(t1SortCol, 'avg', t1SortDir)}
+                      <th className="px-4 py-3 text-right select-none whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'overall_recovery_time', mode: overallMode })}
+                          className="uppercase tracking-wider font-bold text-slate-700 hover:text-emerald-700 hover:underline cursor-pointer"
+                          title="View customer-wise recovery time records"
+                        >
+                          Average Recovery Time
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleT1Sort('avg')}
+                          className="inline-flex align-middle cursor-pointer"
+                          aria-label="Sort by Average Recovery Time"
+                        >
+                          {renderSortIcon(t1SortCol, 'avg', t1SortDir)}
+                        </button>
                       </th>
                     </tr>
                   </thead>
@@ -604,17 +655,49 @@ export default function OverviewView({
                             {row.kind === 'hour' ? (
                               <button
                                 type="button"
-                                onClick={() => setDrilldown({ scope: 'hour_calls', hour: row.hourIndex })}
+                                onClick={() =>
+                                  openDrilldown({
+                                    metric: 'overall_incoming',
+                                    mode: 'hour',
+                                    hour: row.hourIndex,
+                                  })
+                                }
                                 className="font-mono text-blue-700 hover:underline cursor-pointer"
                               >
                                 {row.label}
                               </button>
                             ) : (
-                              row.label
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openDrilldown({
+                                    metric: 'overall_incoming',
+                                    mode: 'day',
+                                    dateKey: row.id,
+                                  })
+                                }
+                                className="text-slate-900 hover:text-blue-700 hover:underline cursor-pointer"
+                              >
+                                {row.label}
+                              </button>
                             )}
                           </td>
                           <td className="px-4 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums text-slate-700 font-medium">
-                            {row.incoming.toLocaleString()}
+                            {row.incoming > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  row.kind === 'hour'
+                                    ? openDrilldown({ metric: 'overall_incoming', mode: 'hour', hour: row.hourIndex })
+                                    : openDrilldown({ metric: 'overall_incoming', mode: 'day', dateKey: row.id })
+                                }
+                                className="text-slate-700 hover:text-blue-700 hover:underline cursor-pointer"
+                              >
+                                {row.incoming.toLocaleString()}
+                              </button>
+                            ) : (
+                              <span className="text-slate-400 font-normal">0</span>
+                            )}
                           </td>
                           <td className="px-4 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums font-bold">
                             {row.missed > 0 ? (
@@ -622,8 +705,8 @@ export default function OverviewView({
                                 type="button"
                                 onClick={() =>
                                   row.kind === 'hour'
-                                    ? setDrilldown({ scope: 'hour_missed', hour: row.hourIndex })
-                                    : setDrilldown({ scope: 'day_missed', dateKey: row.id })
+                                    ? openDrilldown({ metric: 'overall_missed', mode: 'hour', hour: row.hourIndex })
+                                    : openDrilldown({ metric: 'overall_missed', mode: 'day', dateKey: row.id })
                                 }
                                 className="text-red-700 hover:underline cursor-pointer"
                               >
@@ -646,9 +729,25 @@ export default function OverviewView({
                           </td>
                           <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold">
                             {row.avgSeconds !== null ? (
-                              <span className="text-emerald-700">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  row.kind === 'hour'
+                                    ? openDrilldown({
+                                        metric: 'overall_recovery_time',
+                                        mode: 'hour',
+                                        hour: row.hourIndex,
+                                      })
+                                    : openDrilldown({
+                                        metric: 'overall_recovery_time',
+                                        mode: 'day',
+                                        dateKey: row.id,
+                                      })
+                                }
+                                className="text-emerald-700 hover:underline cursor-pointer"
+                              >
                                 {formatAvgRecoverySeconds(row.avgSeconds)}
-                              </span>
+                              </button>
                             ) : (
                               <span className="text-slate-400 font-normal">N/A</span>
                             )}
@@ -663,10 +762,22 @@ export default function OverviewView({
                         OVERALL TOTAL
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-900 border-r border-slate-300">
-                        {report.overallTotal.totalIncomingCalls.toLocaleString()}
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'overall_incoming', mode: overallMode })}
+                          className="hover:text-blue-700 hover:underline cursor-pointer"
+                        >
+                          {report.overallTotal.totalIncomingCalls.toLocaleString()}
+                        </button>
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums text-red-800 border-r border-slate-300">
-                        {report.overallTotal.totalMissedCalls.toLocaleString()}
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'overall_missed', mode: overallMode })}
+                          className="hover:underline cursor-pointer"
+                        >
+                          {report.overallTotal.totalMissedCalls.toLocaleString()}
+                        </button>
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums text-red-800 border-r border-slate-300">
                         {report.overallTotal.missedPercentage === null
@@ -674,7 +785,13 @@ export default function OverviewView({
                           : `${report.overallTotal.missedPercentage.toFixed(1)}%`}
                       </td>
                       <td className="px-4 py-3 text-right font-mono tabular-nums text-emerald-800">
-                        {formatAvgRecoverySeconds(report.overallTotal.avgRecoverySeconds)}
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'overall_recovery_time', mode: overallMode })}
+                          className="hover:underline cursor-pointer"
+                        >
+                          {formatAvgRecoverySeconds(report.overallTotal.avgRecoverySeconds)}
+                        </button>
                       </td>
                     </tr>
                   </tfoot>
@@ -701,7 +818,7 @@ export default function OverviewView({
                     <AlertTriangle className="w-3.5 h-3.5" />
                   )}
                   {report.reconciliationAllPassed
-                    ? 'All 7 Reconciliation Checks Passed'
+                    ? `All ${report.reconciliationChecks.length} Reconciliation Checks Passed`
                     : 'Reconciliation Mismatch Detected — Click to Inspect'}
                 </button>
               </div>
@@ -777,61 +894,149 @@ export default function OverviewView({
                 <table className="w-full text-xs border-collapse min-w-[1040px]">
                   <thead className="bg-slate-100 sticky top-0 z-10 border-b border-slate-300">
                     <tr className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
-                      <th
-                        onClick={() => toggleT2Sort('agentName')}
-                        className="px-4 py-3 text-left border-r border-slate-200 cursor-pointer select-none whitespace-nowrap sticky left-0 bg-slate-100 z-20"
-                      >
-                        Agent Name
-                        {renderSortIcon(t2SortCol, 'agentName', t2SortDir)}
+                      <th className="px-4 py-3 text-left border-r border-slate-200 select-none whitespace-nowrap sticky left-0 bg-slate-100 z-20">
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'agent_directory' })}
+                          className="uppercase tracking-wider font-bold text-slate-700 hover:text-blue-700 hover:underline cursor-pointer"
+                          title="Show agent list and agent details"
+                        >
+                          Agent Name
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleT2Sort('agentName')}
+                          className="inline-flex align-middle cursor-pointer"
+                          aria-label="Sort by Agent Name"
+                        >
+                          {renderSortIcon(t2SortCol, 'agentName', t2SortDir)}
+                        </button>
                       </th>
-                      <th
-                        onClick={() => toggleT2Sort('totalCallEvents')}
-                        className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap"
-                      >
-                        Total Call Events
-                        {renderSortIcon(t2SortCol, 'totalCallEvents', t2SortDir)}
+                      <th className="px-3 py-3 text-right border-r border-slate-200 select-none whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'all_call_events' })}
+                          className="uppercase tracking-wider font-bold text-slate-700 hover:text-blue-700 hover:underline cursor-pointer"
+                          title="Show all call events across all agents"
+                        >
+                          Total Call Events
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleT2Sort('totalCallEvents')}
+                          className="inline-flex align-middle cursor-pointer"
+                          aria-label="Sort by Total Call Events"
+                        >
+                          {renderSortIcon(t2SortCol, 'totalCallEvents', t2SortDir)}
+                        </button>
                       </th>
-                      <th
-                        onClick={() => toggleT2Sort('totalUniqueCustomers')}
-                        className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap"
-                      >
-                        Total Unique Customers
-                        {renderSortIcon(t2SortCol, 'totalUniqueCustomers', t2SortDir)}
+                      <th className="px-3 py-3 text-right border-r border-slate-200 select-none whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'unique_customers' })}
+                          className="uppercase tracking-wider font-bold text-slate-700 hover:text-blue-700 hover:underline cursor-pointer"
+                          title="Show unique customer details"
+                        >
+                          Total Unique Customers
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleT2Sort('totalUniqueCustomers')}
+                          className="inline-flex align-middle cursor-pointer"
+                          aria-label="Sort by Total Unique Customers"
+                        >
+                          {renderSortIcon(t2SortCol, 'totalUniqueCustomers', t2SortDir)}
+                        </button>
                       </th>
-                      <th
-                        onClick={() => toggleT2Sort('eventWiseMissedCalls')}
-                        className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap text-red-800"
-                      >
-                        Event-wise Missed Calls
-                        {renderSortIcon(t2SortCol, 'eventWiseMissedCalls', t2SortDir)}
+                      <th className="px-3 py-3 text-right border-r border-slate-200 select-none whitespace-nowrap text-red-800">
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'missed_events' })}
+                          className="uppercase tracking-wider font-bold text-red-800 hover:underline cursor-pointer"
+                          title="Show all missed call events grouped by agent"
+                        >
+                          Event-wise Missed Calls
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleT2Sort('eventWiseMissedCalls')}
+                          className="inline-flex align-middle cursor-pointer"
+                          aria-label="Sort by Event-wise Missed Calls"
+                        >
+                          {renderSortIcon(t2SortCol, 'eventWiseMissedCalls', t2SortDir)}
+                        </button>
                       </th>
-                      <th
-                        onClick={() => toggleT2Sort('actualUniqueMissedCustomers')}
-                        className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap text-red-800"
-                      >
-                        Actual Unique Missed Customers
-                        {renderSortIcon(t2SortCol, 'actualUniqueMissedCustomers', t2SortDir)}
+                      <th className="px-3 py-3 text-right border-r border-slate-200 select-none whitespace-nowrap text-red-800">
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'unique_missed_customers' })}
+                          className="uppercase tracking-wider font-bold text-red-800 hover:underline cursor-pointer"
+                          title="Show all unique missed customers"
+                        >
+                          Actual Unique Missed Customers
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleT2Sort('actualUniqueMissedCustomers')}
+                          className="inline-flex align-middle cursor-pointer"
+                          aria-label="Sort by Actual Unique Missed Customers"
+                        >
+                          {renderSortIcon(t2SortCol, 'actualUniqueMissedCustomers', t2SortDir)}
+                        </button>
                       </th>
-                      <th
-                        onClick={() => toggleT2Sort('recoveredUniqueCustomers')}
-                        className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap text-emerald-800"
-                      >
-                        Recovered Unique Customers
-                        {renderSortIcon(t2SortCol, 'recoveredUniqueCustomers', t2SortDir)}
+                      <th className="px-3 py-3 text-right border-r border-slate-200 select-none whitespace-nowrap text-emerald-800">
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'recovered_customers' })}
+                          className="uppercase tracking-wider font-bold text-emerald-800 hover:underline cursor-pointer"
+                          title="Show recovered customer details"
+                        >
+                          Recovered Unique Customers
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleT2Sort('recoveredUniqueCustomers')}
+                          className="inline-flex align-middle cursor-pointer"
+                          aria-label="Sort by Recovered Unique Customers"
+                        >
+                          {renderSortIcon(t2SortCol, 'recoveredUniqueCustomers', t2SortDir)}
+                        </button>
                       </th>
-                      <th
-                        onClick={() => toggleT2Sort('lostUniqueCustomers')}
-                        className="px-3 py-3 text-right border-r border-slate-200 cursor-pointer select-none whitespace-nowrap text-red-800"
-                      >
-                        Lost Unique Customers
-                        {renderSortIcon(t2SortCol, 'lostUniqueCustomers', t2SortDir)}
+                      <th className="px-3 py-3 text-right border-r border-slate-200 select-none whitespace-nowrap text-red-800">
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'lost_customers' })}
+                          className="uppercase tracking-wider font-bold text-red-800 hover:underline cursor-pointer"
+                          title="Show lost customer details"
+                        >
+                          Lost Unique Customers
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleT2Sort('lostUniqueCustomers')}
+                          className="inline-flex align-middle cursor-pointer"
+                          aria-label="Sort by Lost Unique Customers"
+                        >
+                          {renderSortIcon(t2SortCol, 'lostUniqueCustomers', t2SortDir)}
+                        </button>
                       </th>
-                      <th
-                        onClick={() => toggleT2Sort('avgRecoverySeconds')}
-                        className="px-3 py-3 text-right cursor-pointer select-none whitespace-nowrap text-emerald-800"
-                      >
-                        Recovery Time
-                        {renderSortIcon(t2SortCol, 'avgRecoverySeconds', t2SortDir)}
+                      <th className="px-3 py-3 text-right select-none whitespace-nowrap text-emerald-800">
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'recovery_time' })}
+                          className="uppercase tracking-wider font-bold text-emerald-800 hover:underline cursor-pointer"
+                          title="Show customer-wise recovery time details"
+                        >
+                          Recovery Time
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleT2Sort('avgRecoverySeconds')}
+                          className="inline-flex align-middle cursor-pointer"
+                          aria-label="Sort by Recovery Time"
+                        >
+                          {renderSortIcon(t2SortCol, 'avgRecoverySeconds', t2SortDir)}
+                        </button>
                       </th>
                     </tr>
                   </thead>
@@ -859,7 +1064,24 @@ export default function OverviewView({
                               agent.isUnassignedRow ? 'text-orange-900 font-bold' : 'text-slate-900'
                             }`}
                           >
-                            {agent.agentName}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openDrilldown({
+                                  metric: agent.isUnassignedRow
+                                    ? 'unassigned_records'
+                                    : 'all_call_events',
+                                  agent: agent.agentName,
+                                })
+                              }
+                              className={`text-left hover:underline cursor-pointer ${
+                                agent.isUnassignedRow
+                                  ? 'text-orange-900 font-bold'
+                                  : 'text-slate-900 hover:text-blue-700'
+                              }`}
+                            >
+                              {agent.agentName}
+                            </button>
                             {agent.extension ? (
                               <span className="ml-1.5 text-[10px] font-normal text-slate-400">
                                 ext. {agent.extension}
@@ -867,64 +1089,129 @@ export default function OverviewView({
                             ) : null}
                           </td>
                           <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums text-slate-700 font-medium">
-                            {agent.totalCallEvents.toLocaleString()}
+                            {agent.totalCallEvents > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openDrilldown({
+                                    metric: agent.isUnassignedRow
+                                      ? 'unassigned_records'
+                                      : 'all_call_events',
+                                    agent: agent.agentName,
+                                  })
+                                }
+                                className="text-slate-700 hover:text-blue-700 hover:underline cursor-pointer"
+                              >
+                                {agent.totalCallEvents.toLocaleString()}
+                              </button>
+                            ) : (
+                              <span className="text-slate-300 font-normal">0</span>
+                            )}
                           </td>
                           <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums text-slate-700 font-medium">
-                            {agent.totalUniqueCustomers.toLocaleString()}
+                            {agent.totalUniqueCustomers > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openDrilldown({
+                                    metric: 'unique_customers',
+                                    agent: agent.agentName,
+                                  })
+                                }
+                                className="text-slate-700 hover:text-blue-700 hover:underline cursor-pointer"
+                              >
+                                {agent.totalUniqueCustomers.toLocaleString()}
+                              </button>
+                            ) : (
+                              <span className="text-slate-300 font-normal">0</span>
+                            )}
                           </td>
                           <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums font-bold">
                             {agent.eventWiseMissedCalls > 0 ? (
-                              agent.isUnassignedRow ? (
-                                <span className="text-red-700">
-                                  {agent.eventWiseMissedCalls.toLocaleString()}
-                                </span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setDrilldown({ scope: 'agent_missed', agentName: agent.agentName })
-                                  }
-                                  className="text-red-700 hover:underline cursor-pointer"
-                                >
-                                  {agent.eventWiseMissedCalls.toLocaleString()}
-                                </button>
-                              )
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openDrilldown({
+                                    metric: 'missed_events',
+                                    agent: agent.agentName,
+                                  })
+                                }
+                                className="text-red-700 hover:underline cursor-pointer"
+                              >
+                                {agent.eventWiseMissedCalls.toLocaleString()}
+                              </button>
                             ) : (
                               <span className="text-slate-300 font-normal">0</span>
                             )}
                           </td>
                           <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums font-bold">
                             {agent.actualUniqueMissedCustomers > 0 ? (
-                              <span className="text-red-700">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openDrilldown({
+                                    metric: 'unique_missed_customers',
+                                    agent: agent.agentName,
+                                  })
+                                }
+                                className="text-red-700 hover:underline cursor-pointer"
+                              >
                                 {agent.actualUniqueMissedCustomers.toLocaleString()}
-                              </span>
+                              </button>
                             ) : (
                               <span className="text-slate-300 font-normal">0</span>
                             )}
                           </td>
                           <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums font-bold">
                             {agent.recoveredUniqueCustomers > 0 ? (
-                              <span className="text-emerald-700">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openDrilldown({
+                                    metric: 'recovered_customers',
+                                    agent: agent.agentName,
+                                  })
+                                }
+                                className="text-emerald-700 hover:underline cursor-pointer"
+                              >
                                 {agent.recoveredUniqueCustomers.toLocaleString()}
-                              </span>
+                              </button>
                             ) : (
                               <span className="text-slate-300 font-normal">0</span>
                             )}
                           </td>
                           <td className="px-3 py-2.5 text-right border-r border-slate-100 font-mono tabular-nums font-bold">
                             {agent.lostUniqueCustomers > 0 ? (
-                              <span className="text-red-700">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openDrilldown({
+                                    metric: 'lost_customers',
+                                    agent: agent.agentName,
+                                  })
+                                }
+                                className="text-red-700 hover:underline cursor-pointer"
+                              >
                                 {agent.lostUniqueCustomers.toLocaleString()}
-                              </span>
+                              </button>
                             ) : (
                               <span className="text-slate-300 font-normal">0</span>
                             )}
                           </td>
                           <td className="px-3 py-2.5 text-right font-mono tabular-nums font-semibold">
                             {agent.avgRecoverySeconds !== null ? (
-                              <span className="text-emerald-700">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openDrilldown({
+                                    metric: 'recovery_time',
+                                    agent: agent.agentName,
+                                  })
+                                }
+                                className="text-emerald-700 hover:underline cursor-pointer"
+                              >
                                 {formatAvgRecoverySeconds(agent.avgRecoverySeconds)}
-                              </span>
+                              </button>
                             ) : (
                               <span className="text-slate-300 font-normal">N/A</span>
                             )}
@@ -936,28 +1223,76 @@ export default function OverviewView({
                   <tfoot className="border-t-2 border-slate-400 bg-[#0f2744] text-white font-extrabold">
                     <tr>
                       <td className="px-4 py-3 text-left border-r border-slate-700 whitespace-nowrap sticky left-0 bg-[#0f2744]">
-                        TEAM TOTAL
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'agent_directory' })}
+                          className="hover:underline cursor-pointer"
+                        >
+                          TEAM TOTAL
+                        </button>
                       </td>
                       <td className="px-3 py-3 text-right font-mono tabular-nums border-r border-slate-700">
-                        {report.agentReconciliationTotal.totalCallEvents.toLocaleString()}
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'all_call_events' })}
+                          className="hover:underline cursor-pointer"
+                        >
+                          {report.agentReconciliationTotal.totalCallEvents.toLocaleString()}
+                        </button>
                       </td>
                       <td className="px-3 py-3 text-right font-mono tabular-nums border-r border-slate-700">
-                        {report.agentReconciliationTotal.totalUniqueCustomers.toLocaleString()}
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'unique_customers' })}
+                          className="hover:underline cursor-pointer"
+                        >
+                          {report.agentReconciliationTotal.totalUniqueCustomers.toLocaleString()}
+                        </button>
                       </td>
                       <td className="px-3 py-3 text-right font-mono tabular-nums text-red-300 border-r border-slate-700">
-                        {report.agentReconciliationTotal.eventWiseMissedCalls.toLocaleString()}
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'missed_events' })}
+                          className="hover:underline cursor-pointer"
+                        >
+                          {report.agentReconciliationTotal.eventWiseMissedCalls.toLocaleString()}
+                        </button>
                       </td>
                       <td className="px-3 py-3 text-right font-mono tabular-nums text-red-300 border-r border-slate-700">
-                        {report.agentReconciliationTotal.actualUniqueMissedCustomers.toLocaleString()}
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'unique_missed_customers' })}
+                          className="hover:underline cursor-pointer"
+                        >
+                          {report.agentReconciliationTotal.actualUniqueMissedCustomers.toLocaleString()}
+                        </button>
                       </td>
                       <td className="px-3 py-3 text-right font-mono tabular-nums text-emerald-300 border-r border-slate-700">
-                        {report.agentReconciliationTotal.recoveredUniqueCustomers.toLocaleString()}
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'recovered_customers' })}
+                          className="hover:underline cursor-pointer"
+                        >
+                          {report.agentReconciliationTotal.recoveredUniqueCustomers.toLocaleString()}
+                        </button>
                       </td>
                       <td className="px-3 py-3 text-right font-mono tabular-nums text-red-300 border-r border-slate-700">
-                        {report.agentReconciliationTotal.lostUniqueCustomers.toLocaleString()}
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'lost_customers' })}
+                          className="hover:underline cursor-pointer"
+                        >
+                          {report.agentReconciliationTotal.lostUniqueCustomers.toLocaleString()}
+                        </button>
                       </td>
                       <td className="px-3 py-3 text-right font-mono tabular-nums text-emerald-300">
-                        {formatAvgRecoverySeconds(report.agentReconciliationTotal.avgRecoverySeconds)}
+                        <button
+                          type="button"
+                          onClick={() => openDrilldown({ metric: 'recovery_time' })}
+                          className="hover:underline cursor-pointer"
+                        >
+                          {formatAvgRecoverySeconds(report.agentReconciliationTotal.avgRecoverySeconds)}
+                        </button>
                       </td>
                     </tr>
                   </tfoot>
@@ -967,6 +1302,15 @@ export default function OverviewView({
           </>
         )
       )}
+
+      <AgentDrilldownDrawer
+        stack={agentDrillStack}
+        filters={filters}
+        activePeriodLabel={report?.activePeriodLabel ?? ''}
+        onNavigate={navigateDrilldown}
+        onBack={backDrilldown}
+        onClose={closeDrilldown}
+      />
 
       <OverviewDrilldownDrawer
         query={drilldown}

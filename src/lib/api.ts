@@ -1,5 +1,7 @@
 import type {
   AdminStatusResponse,
+  AgentDrilldownMetric,
+  AgentDrilldownResponse,
   AppSettings,
   CallRecord,
   CallbackCategory,
@@ -546,3 +548,71 @@ export function triggerOverviewDrilldownExport(
   link.click();
   document.body.removeChild(link);
 }
+
+// ---------------------------------------------------------------------------
+// AGENT-WISE & OVERALL DRILL-DOWN API (Server-side filtering & pagination)
+// ---------------------------------------------------------------------------
+export interface AgentDrilldownQueryParams {
+  metric: AgentDrilldownMetric;
+  agent?: string;
+  mode?: 'day' | 'hour';
+  dateKey?: string;
+  hour?: number;
+  search?: string;
+  filterDate?: string;
+  filterAgent?: string;
+  filterStatus?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  page?: number;
+  pageSize?: number;
+}
+
+function buildAgentDrilldownQs(
+  filters: FilterParams,
+  params: AgentDrilldownQueryParams
+): URLSearchParams {
+  const qs = buildOverviewDateQuery(filters);
+  qs.set('metric', params.metric);
+  if (params.agent) qs.set('agent', params.agent);
+  if (params.mode) qs.set('mode', params.mode);
+  if (params.dateKey) qs.set('dateKey', params.dateKey);
+  if (params.hour !== undefined) qs.set('hour', String(params.hour));
+  if (params.search && params.search.trim()) qs.set('search', params.search.trim());
+  if (params.filterDate) qs.set('filterDate', params.filterDate);
+  if (params.filterAgent && params.filterAgent !== 'ALL') qs.set('filterAgent', params.filterAgent);
+  if (params.filterStatus && params.filterStatus !== 'all') qs.set('filterStatus', params.filterStatus);
+  if (params.sortBy) qs.set('sortBy', params.sortBy);
+  if (params.sortDir) qs.set('sortDir', params.sortDir);
+  if (params.page) qs.set('page', String(params.page));
+  if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+  return qs;
+}
+
+export async function apiGetAgentDrilldown(
+  filters: FilterParams,
+  params: AgentDrilldownQueryParams
+): Promise<AgentDrilldownResponse> {
+  const qs = buildAgentDrilldownQs(filters, params);
+  return fetchJson<AgentDrilldownResponse>(`/api/agent-drilldown?${qs.toString()}`);
+}
+
+export function triggerAgentDrilldownExport(
+  format: 'csv' | 'xlsx',
+  filters: FilterParams,
+  params: AgentDrilldownQueryParams
+): void {
+  const qs = buildAgentDrilldownQs(filters, params);
+  qs.set('format', format);
+  const url = `/api/export/agent-drilldown?${qs.toString()}`;
+  const link = document.createElement('a');
+  link.href = url;
+  const slug = `${params.agent || 'team'}_${params.metric}`
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_');
+  link.download = `pulseline_drilldown_${slug}.${format}`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+

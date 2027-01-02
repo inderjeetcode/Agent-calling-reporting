@@ -819,5 +819,150 @@ export interface AdminStatusResponse {
   source: 'env' | 'db' | 'none';
 }
 
+// ---------------------------------------------------------------------------
+// AGENT-WISE & OVERALL DRILL-DOWN SYSTEM TYPES
+// ---------------------------------------------------------------------------
+export type AgentDrilldownMetric =
+  | 'agent_directory'
+  | 'all_call_events'
+  | 'unique_customers'
+  | 'missed_events'
+  | 'unique_missed_customers'
+  | 'recovered_customers'
+  | 'lost_customers'
+  | 'received_calls'
+  | 'recovery_time'
+  | 'overall_incoming'
+  | 'overall_missed'
+  | 'overall_recovery_time'
+  | 'unassigned_records';
 
+export type UnassignedReason = 'Agent Name Missing' | 'Unmapped Agent';
 
+export interface AgentDrilldownSummary {
+  agentName: string;
+  extension: string;
+  isUnassigned: boolean;
+  isTeamTotal: boolean;
+  totalUniqueCustomers: number;
+  totalCallEvents: number;
+  eventWiseMissedCalls: number;
+  actualUniqueMissedCustomers: number;
+  recoveredUniqueCustomers: number;
+  lostUniqueCustomers: number;
+  receivedCalls: number;
+  recoveryPercentage: number | null;
+  avgRecoverySeconds: number | null;
+  // Unassigned-only breakdown
+  missingAgentCount?: number;
+  unmappedAgentCount?: number;
+}
+
+export interface DrilldownEventRow {
+  id: string; // uid + legIndex
+  uid: string;
+  phoneNormalized: string;
+  phoneDisplay: string;
+  contactName: string;
+  callDate: string;
+  callTime: string;
+  timestampIso: string;
+  hourIndex: number;
+  hourRangeLabel: string;
+  direction: 'incoming' | 'outgoing';
+  callEvent: string;
+  callStatus: string; // Missed | Received | Connected | Unsuccessful | Other
+  rowStatus: string;
+  durationSeconds: number;
+  agentName: string; // Canonical slot (approved agent or 'Unassigned')
+  originalAgentName: string; // Raw name from source record
+  unassignedReason: UnassignedReason | null;
+  missedCallAgent: string;
+  receivingAgent: string | null;
+  recoveryAgent: string | null;
+  receivingCallLabel: string | null;
+  recoveryCallLabel: string | null;
+  recoveryStatus: 'Recovered' | 'Lost' | '—';
+  recoverySeconds: number | null;
+  department: string;
+  importBatchId: string;
+  note: string;
+}
+
+export interface DrilldownCustomerRow {
+  phoneNormalized: string;
+  phoneDisplay: string;
+  contactName: string;
+  callDate: string;
+  callTime: string;
+  timestampIso: string;
+  hourIndex: number;
+  hourRangeLabel: string;
+  totalCallEvents: number;
+  missedEventsCount: number;
+  missedCallAgent: string;
+  receivingAgent: string | null;
+  recoveryAgent: string | null; // Outbound callback recovery agent
+  overallRecoveryAgent: string | null; // Earliest subsequent connected agent (inbound or outbound)
+  recoveryChannel: 'inbound_received' | 'outbound_callback' | null;
+  receivingCallIso: string | null;
+  receivingCallLabel: string | null;
+  recoveryCallIso: string | null;
+  recoveryCallLabel: string | null;
+  firstConnectedLabel: string | null;
+  recoveryStatus: 'Recovered' | 'Lost' | 'No Missed Call';
+  recoverySeconds: number | null;
+  withinOpenWindow: boolean;
+  recoveredAfterPeriod: boolean;
+  importBatchId: string;
+  callStatus: string;
+}
+
+export interface AgentDirectoryRow {
+  agentName: string;
+  extension: string;
+  isUnassignedRow: boolean;
+  totalCallEvents: number;
+  totalUniqueCustomers: number;
+  eventWiseMissedCalls: number;
+  actualUniqueMissedCustomers: number;
+  recoveredUniqueCustomers: number;
+  lostUniqueCustomers: number;
+  receivedCalls: number;
+  recoveryPercentage: number | null;
+  avgRecoverySeconds: number | null;
+}
+
+export interface AgentDrilldownResponse {
+  metric: AgentDrilldownMetric;
+  rowType: 'events' | 'customers' | 'agents';
+  title: string;
+  subtitle: string;
+  activePeriodLabel: string;
+  mode: 'day' | 'hour';
+  dateKey?: string;
+  hour?: number;
+  selectedAgent: string; // 'ALL' | 'TEAM TOTAL' | 'Unassigned' | approved agent
+  summary: AgentDrilldownSummary;
+  // Exact unfiltered metric total before drawer search/status/date refinement
+  metricTotalCount: number;
+  // Filtered total matching active drawer controls
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  availableDates: { dateKey: string; label: string }[];
+  events: DrilldownEventRow[];
+  customers: DrilldownCustomerRow[];
+  agents: AgentDirectoryRow[];
+  unassignedBreakdown?: {
+    missingAgentEvents: number;
+    unmappedAgentEvents: number;
+    unmappedNames: { name: string; count: number }[];
+  };
+  reconciliation: {
+    expectedMetricCount: number;
+    actualMetricCount: number;
+    passed: boolean;
+  };
+}

@@ -336,25 +336,30 @@ async function ensurePostgresSchema(): Promise<void> {
   pgInitPromise = (async () => {
     const runtimePool = getPool();
     const unpooledUrl = process.env.DATABASE_URL_UNPOOLED?.trim() || '';
-    const candidateSeparate = Boolean(unpooledUrl) && unpooledUrl !== runtimeUrl;
+
+    let canTrySeparate = false;
+    if (unpooledUrl && unpooledUrl !== runtimeUrl) {
+      try {
+        const runtimeParsed = new URL(runtimeUrl);
+        const unpooledParsed = new URL(unpooledUrl);
+        canTrySeparate =
+          runtimeParsed.username === unpooledParsed.username &&
+          runtimeParsed.pathname === unpooledParsed.pathname;
+      } catch {
+        canTrySeparate = false;
+      }
+    }
 
     let unpooledPool: Pool | null = null;
     let schemaPool: Pool = runtimePool;
 
     try {
-      if (candidateSeparate) {
+      if (canTrySeparate) {
         try {
           unpooledPool = new Pool(buildPoolConfig(unpooledUrl, 2));
           await unpooledPool.query('SELECT 1');
           schemaPool = unpooledPool;
-        } catch (err) {
-          const code =
-            err && typeof err === 'object' && 'code' in err
-              ? String((err as { code?: unknown }).code ?? '')
-              : 'UNKNOWN';
-          console.warn(
-            `DATABASE_URL_UNPOOLED connection check failed (${code}); falling back to DATABASE_URL for schema initialization.`
-          );
+        } catch {
           if (unpooledPool) {
             await unpooledPool.end().catch(() => {});
             unpooledPool = null;
@@ -504,6 +509,143 @@ export async function getAllDataSnapshot(): Promise<StoreData> {
   }));
 
   return { settings, callRecords, importBatches, leadOverrides, leadAuditLog, agentMappings };
+}
+
+function mapCallRecordRow(r: Record<string, unknown>, agentById: Map<number, string>): CallRecord {
+  const canonical = r.agent_id ? agentById.get(Number(r.agent_id)) ?? null : null;
+  return {
+    uid: String(r.uid),
+    importBatchId: r.import_batch_id ? String(r.import_batch_id) : null,
+    event: String(r.event),
+    callType: String(r.call_type),
+    status: String(r.status),
+    phoneRaw: String(r.phone_number),
+    phoneNormalized: String(r.normalized_phone_number),
+    contactName: String(r.contact_name ?? ''),
+    country: String(r.country ?? 'India'),
+    state: String(r.state ?? ''),
+    durationSeconds: Number(r.duration_seconds ?? 0),
+    billableSeconds: Number(r.billable_seconds ?? 0),
+    pulseCount: Number(r.pulse_count ?? 0),
+    timestampIso: new Date(String(r.timestamp)).toISOString(),
+    userDetail: String(r.user_detail ?? ''),
+    agentRaw: String(r.agent_name_raw ?? ''),
+    agentCanonical: canonical,
+    isUnmappedAgent: !canonical && Boolean(String(r.agent_name_raw ?? '').trim()),
+    department: String(r.department ?? 'General'),
+    logSource: String(r.log_source ?? 'MyOperator'),
+    note: String(r.any_note ?? ''),
+    sourceKind: r.source_kind === 'missed_call_detail' ? 'missed_call_detail' : 'call_record',
+    leadOwnerRaw: String(r.lead_owner_raw ?? ''),
+    connectedDateIso: r.connected_date_iso ? new Date(String(r.connected_date_iso)).toISOString() : null,
+    connectedStatusRaw: String(r.connected_status_raw ?? ''),
+    connectedByRaw: String(r.connected_by_raw ?? ''),
+    createdAt: new Date(String(r.created_at)).toISOString(),
+  };
+}
+
+/**
+ * Server-side scoped PostgreSQL snapshot for drill-down APIs.
+ * Fetches only records inside the selected IST date window plus subsequent
+ * connected/received records for normalized phone numbers present in that window,
+ * avoiding full-table transfers while keeping post-period recovery attribution exact.
+ */
+export async function getScopedDataSnapshot(options: {
+  startDate?: string;
+  endDate?: string;
+}): Promise<{
+  settings: AppSettings;
+  periodRecords: CallRecord[];
+  followUpRecords: CallRecord[];
+  agentMappings: AgentMapping[];
+}> {
+  await ensurePostgresSchema();
+  const pool = getPool();
+
+  const [settingsRes, agentsRes, mappingsRes] = await Promise.all([
+    pool.query('SELECT * FROM settings WHERE id = 1'),
+    pool.query('SELECT id, agent_name FROM agents'),
+    pool.query(
+      'SELECT aa.raw_agent_name, a.agent_name, aa.created_at FROM agent_aliases aa JOIN agents a ON a.id = aa.agent_id ORDER BY aa.created_at DESC'
+    ),
+  ]);
+
+  const agentById = new Map<number, string>();
+  for (const a of agentsRes.rows) {
+    agentById.set(Number(a.id), String(a.agent_name));
+  }
+
+  const s = settingsRes.rows[0];
+  const settings: AppSettings = s
+    ? {
+        slaThresholdMinutes: Number(s.sla_threshold_minutes),
+        observationWindowHours: Number(s.observation_window_hours),
+        minSampleForRanking: Number(s.min_sample_for_ranking),
+        defaultDateRange: String(s.default_date_range ?? 'last30'),
+        timezone: String(s.timezone ?? 'Asia/Kolkata'),
+        retentionDays: Number(s.retention_days ?? 730),
+        departments: Array.isArray(s.departments_json) ? s.departments_json : [...DEFAULT_DEPARTMENTS],
+        scoreWeights:
+          s.score_weights_json && typeof s.score_weights_json === 'object'
+            ? { ...DEFAULT_SETTINGS.scoreWeights, ...s.score_weights_json }
+            : { ...DEFAULT_SETTINGS.scoreWeights },
+        updatedAt: new Date(s.updated_at).toISOString(),
+      }
+    : { ...DEFAULT_SETTINGS };
+
+  const agentMappings: AgentMapping[] = mappingsRes.rows.map((m) => ({
+    rawName: String(m.raw_agent_name),
+    canonicalAgent: String(m.agent_name),
+    createdAt: new Date(m.created_at).toISOString(),
+  }));
+
+  const whereParts: string[] = [];
+  const params: unknown[] = [];
+  const hasValidDate = (v?: string) => Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
+
+  let startBoundIso: string | null = null;
+  let endBoundIso: string | null = null;
+
+  if (hasValidDate(options.startDate)) {
+    startBoundIso = `${options.startDate}T00:00:00.000+05:30`;
+    params.push(startBoundIso);
+    whereParts.push(`timestamp >= $${params.length}::timestamptz`);
+  }
+  if (hasValidDate(options.endDate)) {
+    endBoundIso = `${options.endDate}T23:59:59.999+05:30`;
+    params.push(endBoundIso);
+    whereParts.push(`timestamp <= $${params.length}::timestamptz`);
+  }
+
+  const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+  const periodRes = await pool.query(
+    `SELECT * FROM call_records ${whereSql} ORDER BY timestamp ASC`,
+    params
+  );
+  const periodRecords = periodRes.rows.map((r) => mapCallRecordRow(r, agentById));
+
+  let followUpRecords: CallRecord[] = [];
+  if (endBoundIso && periodRecords.length > 0) {
+    const missedPhones = Array.from(
+      new Set(
+        periodRecords
+          .map((r) => r.phoneNormalized)
+          .filter((p) => Boolean(p))
+      )
+    );
+    if (missedPhones.length > 0) {
+      const followRes = await pool.query(
+        `SELECT * FROM call_records
+         WHERE normalized_phone_number = ANY($1::text[])
+           AND timestamp > $2::timestamptz
+         ORDER BY timestamp ASC`,
+        [missedPhones, endBoundIso]
+      );
+      followUpRecords = followRes.rows.map((r) => mapCallRecordRow(r, agentById));
+    }
+  }
+
+  return { settings, periodRecords, followUpRecords, agentMappings };
 }
 
 export async function insertCallRecordsIdempotent(
