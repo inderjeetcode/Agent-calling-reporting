@@ -22,6 +22,10 @@ import {
   VALID_AGENT_DRILLDOWN_METRICS,
 } from './drilldownEngine.ts';
 import {
+  buildFrtAcdDrilldownPayload,
+  type FrtAcdDrilldownQuery,
+} from './frtAcdEngine.ts';
+import {
   DatabaseConfigError,
   checkDatabaseHealth,
   clearAllData,
@@ -602,6 +606,148 @@ export function createApiApp(): Express {
     };
   };
 
+  const parseFrtAcdDrilldownQuery = (q: Record<string, unknown>): FrtAcdDrilldownQuery | null => {
+    const metricRaw = typeof q.metric === 'string' ? q.metric.trim() : '';
+    if (metricRaw !== 'frt' && metricRaw !== 'acd') return null;
+
+    const agent = typeof q.agent === 'string' && q.agent.trim() ? q.agent.trim() : undefined;
+    const mode: 'day' | 'hour' = q.mode === 'hour' ? 'hour' : 'day';
+    const dateKey =
+      typeof q.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(q.dateKey.trim())
+        ? q.dateKey.trim()
+        : undefined;
+    const hourRaw = q.hour !== undefined && q.hour !== '' ? Number(q.hour) : NaN;
+    const hour = Number.isInteger(hourRaw) && hourRaw >= 0 && hourRaw <= 23 ? hourRaw : undefined;
+    const responseStatus: 'all' | 'responded' | 'unanswered' =
+      q.responseStatus === 'responded' || q.responseStatus === 'unanswered'
+        ? q.responseStatus
+        : 'all';
+    const callDirection: 'all' | 'incoming' | 'outgoing' =
+      q.callDirection === 'incoming' || q.callDirection === 'outgoing'
+        ? q.callDirection
+        : 'all';
+    const search = typeof q.search === 'string' ? q.search.slice(0, 100) : undefined;
+    const sortBy = typeof q.sortBy === 'string' ? q.sortBy.slice(0, 40) : undefined;
+    const sortDir: 'asc' | 'desc' = q.sortDir === 'asc' ? 'asc' : 'desc';
+    const pageRaw = Number(q.page);
+    const pageSizeRaw = Number(q.pageSize);
+
+    return {
+      metric: metricRaw,
+      agent,
+      mode,
+      dateKey,
+      hour,
+      responseStatus,
+      callDirection,
+      search,
+      sortBy,
+      sortDir,
+      page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
+      pageSize:
+        Number.isFinite(pageSizeRaw) && pageSizeRaw >= 10 && pageSizeRaw <= 200
+          ? Math.floor(pageSizeRaw)
+          : 25,
+    };
+  };
+
+  app.get('/api/frt-acd-drilldown', async (req, res, next) => {
+    try {
+      const parsed = parseFrtAcdDrilldownQuery(req.query as Record<string, unknown>);
+      if (!parsed) {
+        res.status(400).json({ error: 'Invalid FRT/ACD metric requested (expected frt or acd).' });
+        return;
+      }
+      const filters = parseFilters(req.query as Record<string, unknown>);
+      const dateOnlyFilters: FilterParams = {
+        startDate: filters.startDate,
+        endDate: filters.endDate,
+        startTime: filters.startTime,
+        endTime: filters.endTime,
+        department: filters.department,
+        phone: filters.phone,
+      };
+      const snap = await getAllDataSnapshot();
+      const periodRecords = filterRecords(snap.callRecords, dateOnlyFilters);
+      const payload = buildFrtAcdDrilldownPayload(
+        periodRecords,
+        snap.callRecords,
+        snap.agentMappings,
+        dateOnlyFilters,
+        parsed
+      );
+      res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/export/frt-acd-drilldown', async (req, res, next) => {
+    try {
+      const parsed = parseFrtAcdDrilldownQuery(req.query as Record<string, unknown>);
+      if (!parsed) {
+        res.status(400).json({ error: 'Invalid FRT/ACD export metric requested.' });
+        return;
+      }
+      const format = req.query.format === 'xlsx' ? 'xlsx' : 'csv';
+      const filters = parseFilters(req.query as Record<string, unknown>);
+      const dateOnlyFilters: FilterParams = {
+        startDate: filters.startDate,
+        endDate: filters.endDate,
+        startTime: filters.startTime,
+        endTime: filters.endTime,
+        department: filters.department,
+        phone: filters.phone,
+      };
+      const snap = await getAllDataSnapshot();
+      const periodRecords = filterRecords(snap.callRecords, dateOnlyFilters);
+      const payload = buildFrtAcdDrilldownPayload(
+        periodRecords,
+        snap.callRecords,
+        snap.agentMappings,
+        dateOnlyFilters,
+        { ...parsed, skipPagination: true }
+      );
+
+      if (payload.metric === 'frt') {
+        const rows = payload.frtRows.map((r) => ({
+          'Customer Number': r.phoneDisplay,
+          'Enquiry Received Date/Time (IST)': r.enquiryReceivedLabel,
+          'Enquiry Received Agent': r.enquiryReceivedAgent,
+          'First Response Date/Time (IST)': r.firstResponseLabel ?? '—',
+          'First Response Agent': r.firstResponseAgent ?? '—',
+          'FRT (Minutes)': r.frtMinutes ?? 'N/A',
+          'FRT (Min & Sec)': formatAvgDuration(r.frtSeconds),
+          'Response Status':
+            r.responseStatus === 'Unanswered'
+              ? 'Unanswered'
+              : r.responseChannel === 'inbound_received'
+              ? 'Responded (Inbound)'
+              : 'Responded (Callback)',
+        }));
+        const slug = (parsed.agent || 'all').toLowerCase().replace(/[^a-z0-9_-]+/g, '_');
+        sendTabularExport(res, rows, `pulseline_frt_details_${slug}`, format, 'FRT Details');
+        return;
+      }
+
+      const rows = payload.acdRows.map((c) => ({
+        'Customer Number': c.phoneDisplay,
+        'Call Date/Time (IST)': c.callLabel,
+        'Agent Name': c.agentName,
+        'Call Status': c.callStatus,
+        'Call Event': c.callEvent,
+        'Actual Duration (Min & Sec)': formatAvgDuration(c.durationSeconds),
+        'Actual Duration (Seconds)': c.durationSeconds,
+        UID: c.uid,
+      }));
+      const slug = (parsed.agent || 'all').toLowerCase().replace(/[^a-z0-9_-]+/g, '_');
+      sendTabularExport(res, rows, `pulseline_acd_details_${slug}`, format, 'ACD Details');
+      return;
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get('/api/agent-drilldown', async (req, res, next) => {
     try {
       const parsed = parseAgentDrilldownQuery(req.query as Record<string, unknown>);
@@ -887,6 +1033,23 @@ export function createApiApp(): Express {
           Note: c.note,
         }));
         sendTabularExport(res, rows, 'pulseline_event_vs_unique', format, 'Comparison');
+        return;
+      }
+
+      if (table === 'frt-acd-agents') {
+        const rows = [...central.frtAcd.agentRows, central.frtAcd.teamTotal].map((a) => ({
+          'Agent Name': a.agentName,
+          'Enquiries Handled (Responded)': a.enquiriesHandled,
+          'Unanswered Enquiries': a.unansweredEnquiries,
+          'Average FRT': a.avgFrtSeconds === null ? 'Data Not Available' : formatAvgDuration(a.avgFrtSeconds),
+          'Connected Calls': a.connectedCalls,
+          'Incoming Connected': a.incomingConnectedCalls,
+          'Outgoing Connected': a.outgoingConnectedCalls,
+          'Total Connected Duration': formatAvgDuration(a.totalConnectedDurationSeconds),
+          'Total Connected Duration (Seconds)': a.totalConnectedDurationSeconds,
+          'Average ACD': a.avgAcdSeconds === null ? 'Data Not Available' : formatAvgDuration(a.avgAcdSeconds),
+        }));
+        sendTabularExport(res, rows, 'pulseline_frt_acd_agents', format, 'FRT & ACD Agents');
         return;
       }
 

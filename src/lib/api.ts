@@ -11,6 +11,7 @@ import type {
   DrilldownResponse,
   FilterParams,
   FollowUpStatus,
+  FrtAcdDrilldownResponse,
   ImportBatch,
   LeadAuditEntry,
   MissedCallCase,
@@ -513,7 +514,7 @@ export async function apiGetOverviewDrilldown(
 }
 
 export function triggerOverviewTableExport(
-  table: 'overall-day' | 'overall-hour' | 'agents' | 'comparison',
+  table: 'overall-day' | 'overall-hour' | 'agents' | 'comparison' | 'frt-acd-agents',
   format: 'csv' | 'xlsx',
   filters: FilterParams
 ): void {
@@ -611,6 +612,75 @@ export function triggerAgentDrilldownExport(
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '_');
   link.download = `pulseline_drilldown_${slug}.${format}`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+// ---------------------------------------------------------------------------
+// FRT & ACD DRILL-DOWN API
+// ---------------------------------------------------------------------------
+export interface FrtAcdDrilldownQueryParams {
+  metric: 'frt' | 'acd';
+  agent?: string;
+  mode?: 'day' | 'hour';
+  dateKey?: string;
+  hour?: number;
+  responseStatus?: 'all' | 'responded' | 'unanswered';
+  callDirection?: 'all' | 'incoming' | 'outgoing';
+  search?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  page?: number;
+  pageSize?: number;
+}
+
+function buildFrtAcdDrilldownQs(
+  filters: FilterParams,
+  params: FrtAcdDrilldownQueryParams
+): URLSearchParams {
+  const qs = buildOverviewDateQuery(filters);
+  qs.set('metric', params.metric);
+  if (params.agent && params.agent !== 'ALL') qs.set('agent', params.agent);
+  if (params.mode) qs.set('mode', params.mode);
+  if (params.dateKey) qs.set('dateKey', params.dateKey);
+  if (params.hour !== undefined) qs.set('hour', String(params.hour));
+  if (params.responseStatus && params.responseStatus !== 'all') {
+    qs.set('responseStatus', params.responseStatus);
+  }
+  if (params.callDirection && params.callDirection !== 'all') {
+    qs.set('callDirection', params.callDirection);
+  }
+  if (params.search && params.search.trim()) qs.set('search', params.search.trim());
+  if (params.sortBy) qs.set('sortBy', params.sortBy);
+  if (params.sortDir) qs.set('sortDir', params.sortDir);
+  if (params.page) qs.set('page', String(params.page));
+  if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+  return qs;
+}
+
+export async function apiGetFrtAcdDrilldown(
+  filters: FilterParams,
+  params: FrtAcdDrilldownQueryParams
+): Promise<FrtAcdDrilldownResponse> {
+  const qs = buildFrtAcdDrilldownQs(filters, params);
+  return fetchJson<FrtAcdDrilldownResponse>(`/api/frt-acd-drilldown?${qs.toString()}`);
+}
+
+export function triggerFrtAcdDrilldownExport(
+  format: 'csv' | 'xlsx',
+  filters: FilterParams,
+  params: FrtAcdDrilldownQueryParams
+): void {
+  const qs = buildFrtAcdDrilldownQs(filters, params);
+  qs.set('format', format);
+  const url = `/api/export/frt-acd-drilldown?${qs.toString()}`;
+  const link = document.createElement('a');
+  link.href = url;
+  const slug = `${params.metric}_${params.agent || 'all'}`
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_');
+  link.download = `pulseline_${slug}.${format}`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);

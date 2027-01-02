@@ -804,6 +804,156 @@ export interface CentralDashboardPayload {
   nonRosterAgentNames: { name: string; count: number }[];
   customerOutcomes: CustomerAttributionRow[];
   hasSampleData: boolean;
+  frtAcd: FrtAcdPayload;
+}
+
+// ---------------------------------------------------------------------------
+// FRT (FIRST RESPONSE TIME) & ACD (AVERAGE CALL DURATION) TYPES
+// ---------------------------------------------------------------------------
+export type FrtResponseStatus = 'Responded' | 'Unanswered';
+export type FrtResponseChannel = 'inbound_received' | 'outbound_callback' | null;
+export type AcdCallDirection = 'incoming' | 'outgoing';
+
+export interface FrtAcdSummary {
+  // FRT metrics
+  totalEnquiries: number;
+  eligibleRespondedEnquiries: number;
+  inboundRespondedEnquiries: number;
+  callbackRespondedEnquiries: number;
+  unansweredEnquiries: number;
+  totalFrtSeconds: number;
+  avgFrtSeconds: number | null;
+  avgFrtMinutes: number | null;
+  frtAvailable: boolean;
+  frtUnavailableReason: string | null;
+  // ACD metrics
+  totalConnectedCalls: number;
+  incomingConnectedCalls: number;
+  outgoingConnectedCalls: number;
+  totalConnectedDurationSeconds: number;
+  avgAcdSeconds: number | null;
+  avgAcdMinutes: number | null;
+  connectedCallsMissingDuration: number;
+  excludedNonConnectedCalls: number;
+  acdAvailable: boolean;
+  acdUnavailableReason: string | null;
+}
+
+export interface FrtAcdAgentRow {
+  agentName: string;
+  extension: string;
+  isUnassignedRow: boolean;
+  enquiriesHandled: number; // Responded enquiries attributed to firstResponseAgent
+  unansweredEnquiries: number; // Unanswered enquiries attributed to original missedCallAgent
+  totalEnquiriesForAgent: number; // enquiriesHandled + unansweredEnquiries
+  totalFrtSeconds: number;
+  avgFrtSeconds: number | null;
+  connectedCalls: number;
+  incomingConnectedCalls: number;
+  outgoingConnectedCalls: number;
+  totalConnectedDurationSeconds: number;
+  avgAcdSeconds: number | null;
+}
+
+export interface FrtAcdPeriodRow {
+  key: string; // dateKey (YYYY-MM-DD) or hourIndex string
+  label: string;
+  hourIndex?: number;
+  totalEnquiries: number;
+  respondedEnquiries: number;
+  unansweredEnquiries: number;
+  totalFrtSeconds: number;
+  avgFrtSeconds: number | null;
+  connectedCalls: number;
+  totalConnectedDurationSeconds: number;
+  avgAcdSeconds: number | null;
+}
+
+export interface FrtEnquiryRow {
+  id: string;
+  phoneNormalized: string;
+  phoneDisplay: string;
+  contactName: string;
+  enquiryReceivedIso: string;
+  enquiryReceivedDate: string;
+  enquiryReceivedTime: string;
+  enquiryReceivedLabel: string;
+  dateKey: string;
+  hourIndex: number;
+  hourRangeLabel: string;
+  enquiryReceivedAgent: string; // Original missed call agent
+  firstResponseIso: string | null;
+  firstResponseDate: string | null;
+  firstResponseTime: string | null;
+  firstResponseLabel: string | null;
+  firstResponseAgent: string | null;
+  responseChannel: FrtResponseChannel;
+  responseStatus: FrtResponseStatus;
+  frtSeconds: number | null;
+  frtMinutes: number | null;
+  missedEventsCount: number;
+}
+
+export interface AcdCallRow {
+  id: string;
+  uid: string;
+  phoneNormalized: string;
+  phoneDisplay: string;
+  contactName: string;
+  callTimestampIso: string;
+  callDate: string;
+  callTime: string;
+  callLabel: string;
+  dateKey: string;
+  hourIndex: number;
+  hourRangeLabel: string;
+  agentName: string;
+  originalAgentName: string;
+  extension: string;
+  direction: AcdCallDirection;
+  callStatus: 'Received (Incoming)' | 'Connected (Outgoing)';
+  callEvent: string;
+  durationSeconds: number;
+  durationMinutes: number;
+  department: string;
+  note: string;
+}
+
+export interface FrtAcdPayload {
+  summary: FrtAcdSummary;
+  agentRows: FrtAcdAgentRow[];
+  teamTotal: FrtAcdAgentRow;
+  dailyRows: FrtAcdPeriodRow[];
+  hourlyRows: FrtAcdPeriodRow[];
+  dailyTotalsMatchHourly: boolean;
+  reconciliationChecks: ReconciliationCheckItem[];
+  reconciliationAllPassed: boolean;
+  dataAvailabilityNotes: string[];
+}
+
+export interface FrtAcdDrilldownResponse {
+  metric: 'frt' | 'acd';
+  title: string;
+  subtitle: string;
+  activePeriodLabel: string;
+  selectedAgent: string;
+  mode: 'day' | 'hour';
+  dateKey?: string;
+  hour?: number;
+  summary: FrtAcdSummary;
+  metricTotalCount: number;
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  availableDates: { dateKey: string; label: string }[];
+  frtRows: FrtEnquiryRow[];
+  acdRows: AcdCallRow[];
+  reconciliation: {
+    expectedCount: number;
+    actualCount: number;
+    passed: boolean;
+  };
 }
 
 export interface PaginatedImportsResponse {

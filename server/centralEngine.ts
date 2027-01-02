@@ -28,6 +28,7 @@ import {
   toIstParts,
   type AttributedCallLeg,
 } from './recoveryEngine.ts';
+import { computeFrtAcdData } from './frtAcdEngine.ts';
 
 const APPROVED_SET = new Set<string>(APPROVED_AGENTS);
 const UNASSIGNED_LABEL = 'Unassigned';
@@ -1078,6 +1079,7 @@ export function buildCentralDashboardPayload(
       recoveredAfterPeriod: c.recoveredAfterPeriod,
     })),
     hasSampleData,
+    frtAcd: computeFrtAcdData(periodRecords, allRecords, agentMappings).payload,
   };
 }
 

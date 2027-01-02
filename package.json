@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server/recoveryEngine.test.ts server/centralEngine.test.ts server/drilldownEngine.test.ts"
+    "test": "tsx --test server/recoveryEngine.test.ts server/centralEngine.test.ts server/drilldownEngine.test.ts server/frtAcdEngine.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

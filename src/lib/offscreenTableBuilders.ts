@@ -1,5 +1,5 @@
 import type { CentralDashboardPayload, ImportBatch } from '../../shared/constants.ts';
-import { formatAvgRecoverySeconds, type OverallViewMode } from './overviewReportImage.ts';
+import { formatAvgRecoverySeconds, formatTotalDuration, type OverallViewMode } from './overviewReportImage.ts';
 import type { TableCaptureSection } from './tableImageExport.ts';
 
 function formatIst(iso: string): string {
@@ -516,5 +516,55 @@ export function buildImportHistorySection(batches: ImportBatch[]): TableCaptureS
     badgeText: 'UPLOAD AUDIT',
     tableEl,
     minWidth: 1020,
+  };
+}
+
+export function buildFrtAcdAgentsSection(report: CentralDashboardPayload): TableCaptureSection {
+  const tt = report.frtAcd.teamTotal;
+  const tableEl = createStyledTable(
+    [
+      { label: 'Agent Name' },
+      { label: 'Enquiries Handled', align: 'right', color: '#1e40af' },
+      { label: 'Unanswered', align: 'right', color: '#991b1b' },
+      { label: 'Avg FRT', align: 'right', color: '#1e40af' },
+      { label: 'Connected Calls', align: 'right', color: '#065f46' },
+      { label: 'Total Connected Duration', align: 'right', color: '#065f46' },
+      { label: 'Avg ACD', align: 'right', color: '#065f46' },
+    ],
+    report.frtAcd.agentRows.map((a, idx) => ({
+      bg: a.isUnassignedRow ? '#fff7ed' : idx % 2 === 1 ? '#f8fafc' : '#ffffff',
+      cells: [
+        { text: a.extension ? `${a.agentName} (ext. ${a.extension})` : a.agentName, bold: true, color: a.isUnassignedRow ? '#9a3412' : '#0f172a' },
+        { text: a.enquiriesHandled.toLocaleString(), align: 'right', bold: a.enquiriesHandled > 0, mono: true, color: a.enquiriesHandled > 0 ? '#1d4ed8' : '#cbd5e1' },
+        { text: a.unansweredEnquiries.toLocaleString(), align: 'right', bold: a.unansweredEnquiries > 0, mono: true, color: a.unansweredEnquiries > 0 ? '#b91c1c' : '#cbd5e1' },
+        { text: a.avgFrtSeconds !== null ? formatAvgRecoverySeconds(a.avgFrtSeconds) : 'Data Not Available', align: 'right', bold: a.avgFrtSeconds !== null, mono: true, color: a.avgFrtSeconds !== null ? '#1d4ed8' : '#94a3b8' },
+        { text: a.connectedCalls.toLocaleString(), align: 'right', bold: a.connectedCalls > 0, mono: true, color: a.connectedCalls > 0 ? '#047857' : '#cbd5e1' },
+        { text: a.connectedCalls > 0 ? formatTotalDuration(a.totalConnectedDurationSeconds) : '—', align: 'right', mono: true, color: a.connectedCalls > 0 ? '#334155' : '#cbd5e1' },
+        { text: a.avgAcdSeconds !== null ? formatAvgRecoverySeconds(a.avgAcdSeconds) : 'Data Not Available', align: 'right', bold: a.avgAcdSeconds !== null, mono: true, color: a.avgAcdSeconds !== null ? '#047857' : '#94a3b8' },
+      ],
+    })),
+    {
+      bg: '#0f2744',
+      textColor: '#ffffff',
+      cells: [
+        { text: 'TEAM TOTAL' },
+        { text: tt.enquiriesHandled.toLocaleString(), align: 'right', mono: true, color: '#93c5fd' },
+        { text: tt.unansweredEnquiries.toLocaleString(), align: 'right', mono: true, color: '#fca5a5' },
+        { text: tt.avgFrtSeconds !== null ? formatAvgRecoverySeconds(tt.avgFrtSeconds) : 'Data Not Available', align: 'right', mono: true, color: '#93c5fd' },
+        { text: tt.connectedCalls.toLocaleString(), align: 'right', mono: true, color: '#6ee7b7' },
+        { text: tt.connectedCalls > 0 ? formatTotalDuration(tt.totalConnectedDurationSeconds) : '—', align: 'right', mono: true, color: '#e2e8f0' },
+        { text: tt.avgAcdSeconds !== null ? formatAvgRecoverySeconds(tt.avgAcdSeconds) : 'Data Not Available', align: 'right', mono: true, color: '#6ee7b7' },
+      ],
+    },
+    980
+  );
+
+  return {
+    id: 'frt-acd-agents',
+    title: 'Agent-Wise FRT & ACD Performance',
+    subtitle: `${report.frtAcd.agentRows.length} rows (21 Approved Agents + Unassigned)`,
+    badgeText: report.frtAcd.reconciliationAllPassed ? 'RECONCILED' : 'CHECK DELTAS',
+    tableEl,
+    minWidth: 980,
   };
 }

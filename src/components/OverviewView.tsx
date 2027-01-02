@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -14,11 +14,12 @@ import {
   RotateCcw,
   Search,
 } from 'lucide-react';
-import type {
-  AgentReconciliationRow,
-  CentralDashboardPayload,
-  FilterParams,
-  MissedCallCase,
+import {
+  APPROVED_AGENTS,
+  type AgentReconciliationRow,
+  type CentralDashboardPayload,
+  type FilterParams,
+  type MissedCallCase,
 } from '../../shared/constants.ts';
 import {
   triggerOverviewTableExport,
@@ -30,9 +31,10 @@ import {
 } from '../lib/overviewReportImage.ts';
 import { useReportImage } from '../context/ReportImageContext.tsx';
 import AgentDrilldownDrawer, { type DrilldownNavTarget } from './AgentDrilldownDrawer.tsx';
+import FrtAcdDrilldownDrawer, { type FrtAcdDrilldownTarget } from './FrtAcdDrilldownDrawer.tsx';
+import { FrtAcdAgentTable, FrtAcdKpiCards } from './FrtAcdSection.tsx';
 import OverviewDrilldownDrawer from './OverviewDrilldownDrawer.tsx';
 import TableImageActions, { TableSelectCheckbox } from './TableImageActions.tsx';
-import { useRef } from 'react';
 
 interface OverviewViewProps {
   report: CentralDashboardPayload | null;
@@ -88,6 +90,12 @@ export default function OverviewView({
 
   const [drilldown, setDrilldown] = useState<OverviewDrilldownParams | null>(null);
   const [agentDrillStack, setAgentDrillStack] = useState<DrilldownNavTarget[]>([]);
+  const [selectedAgent, setSelectedAgent] = useState<string>(filters.agent ?? 'ALL');
+  const [frtAcdTarget, setFrtAcdTarget] = useState<FrtAcdDrilldownTarget | null>(null);
+
+  useEffect(() => {
+    setSelectedAgent(filters.agent ?? 'ALL');
+  }, [filters.agent]);
 
   const openDrilldown = (target: DrilldownNavTarget) => {
     setAgentDrillStack([{ ...target, mode: target.mode ?? overallMode }]);
@@ -119,6 +127,7 @@ export default function OverviewView({
   const handleReset = () => {
     setT1Search('');
     setT2Search('');
+    setSelectedAgent('ALL');
     onResetFilters();
   };
 
@@ -461,6 +470,23 @@ export default function OverviewView({
               className="w-full sm:w-auto h-11 sm:h-9 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
+          <div className="min-w-0">
+            <label className="block text-[11px] font-semibold text-slate-600 mb-1">Agent (FRT & ACD)</label>
+            <select
+              value={selectedAgent}
+              onChange={(e) => setSelectedAgent(e.target.value)}
+              className="w-full sm:w-auto h-11 sm:h-9 px-2.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+              aria-label="Filter FRT and ACD metrics by agent"
+            >
+              <option value="ALL">All Agents</option>
+              {APPROVED_AGENTS.map((a) => (
+                <option key={a} value={a}>
+                  {a}
+                </option>
+              ))}
+              <option value="Unassigned">Unassigned</option>
+            </select>
+          </div>
 
           <button
             type="button"
@@ -527,6 +553,13 @@ export default function OverviewView({
       ) : (
         report && (
           <>
+            {/* 1B. FRT & ACD KPI CARDS */}
+            <FrtAcdKpiCards
+              report={report}
+              selectedAgent={selectedAgent}
+              onOpenDrilldown={setFrtAcdTarget}
+            />
+
             {/* 2. EVENT-WISE VS ACTUAL UNIQUE COMPARISON TABLE */}
             <section className="border border-slate-300 rounded-lg bg-white overflow-hidden w-full max-w-full">
               <div className="bg-[#0f2744] px-3.5 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
@@ -1465,6 +1498,16 @@ export default function OverviewView({
                 </table>
               </div>
             </section>
+
+            {/* 5. AGENT-WISE FRT & ACD PERFORMANCE */}
+            <FrtAcdAgentTable
+              report={report}
+              filters={filters}
+              selectedAgent={selectedAgent}
+              overallMode={overallMode}
+              onChangeOverallMode={onChangeOverallMode}
+              onOpenDrilldown={setFrtAcdTarget}
+            />
           </>
         )
       )}
@@ -1476,6 +1519,13 @@ export default function OverviewView({
         onNavigate={navigateDrilldown}
         onBack={backDrilldown}
         onClose={closeDrilldown}
+      />
+
+      <FrtAcdDrilldownDrawer
+        target={frtAcdTarget}
+        filters={filters}
+        activePeriodLabel={report?.activePeriodLabel ?? ''}
+        onClose={() => setFrtAcdTarget(null)}
       />
 
       <OverviewDrilldownDrawer

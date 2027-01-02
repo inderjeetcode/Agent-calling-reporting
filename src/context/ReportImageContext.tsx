@@ -26,6 +26,7 @@ import {
   buildComparisonSection,
   buildCrossAgentPairsSection,
   buildCustomerAttributionSection,
+  buildFrtAcdAgentsSection,
   buildImportHistorySection,
   buildOverallPerformanceSection,
   buildRecoveryAgentsSection,
@@ -52,6 +53,7 @@ export const TABLE_CATALOG: CatalogTableItem[] = [
   { id: 'comparison', label: 'Event-Wise vs Actual Unique Comparison', group: 'Main Dashboard' },
   { id: 'overall-performance', label: 'Overall Call Performance', group: 'Main Dashboard' },
   { id: 'agent-reconciliation', label: 'Agent-Wise Reconciliation', group: 'Main Dashboard' },
+  { id: 'frt-acd-agents', label: 'Agent-Wise FRT & ACD Performance', group: 'Main Dashboard' },
   { id: 'recovery-buckets', label: 'Cumulative Recovery Buckets', group: 'Recovery Analysis' },
   { id: 'recovery-agents', label: 'Agent Recovery Performance', group: 'Recovery Analysis' },
   { id: 'customer-attribution', label: 'Customer-Level Attribution', group: 'Recovery Analysis' },
@@ -204,6 +206,8 @@ export function ReportImageProvider({
           return buildOverallPerformanceSection(report, overallMode);
         case 'agent-reconciliation':
           return buildAgentReconciliationSection(report);
+        case 'frt-acd-agents':
+          return buildFrtAcdAgentsSection(report);
         case 'recovery-buckets':
           return buildRecoveryBucketsSection(report);
         case 'recovery-agents':
